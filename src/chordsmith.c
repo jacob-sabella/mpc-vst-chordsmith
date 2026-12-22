@@ -11,6 +11,7 @@
 #include "seq_out.h"
 #include "synth.h"
 #include "engine.h"   /* copied from mpc-vst-plugins wrapper/ into vst/build/ by vst/build.sh */
+#include <errno.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -25,6 +26,10 @@
 #define LATE_MS 2000          /* on any other channel, this late still: MPC under load returned echoes after 400 ms and more */
 #define LIM_CEIL 0.89f        /* the preview synth's limiter: peaks held at -1 dBFS */
 #define LIM_RELEASE (1.0f / (0.12f * SR))
+#define OUTQ_N 256            /* note-offs (and zero CCs) ALSA refused, to send again at the next block */
+/* controls passed through to the port (and their echoes counted, as notes are): the mod wheel, the sustain pedal, channel
+ * pressure, pitch bend (counted by its top 7 bits), and the all sound / all notes off ALL OFF sends */
+enum { CK_MOD, CK_PEDAL, CK_PRESS, CK_BEND, CK_SOUND_OFF, CK_NOTES_OFF, CK_N };
 #define MAX_OUT 32            /* notes one held chord can send (a harp runs a chord up four octaves) */
 /* PERFORM: how a held chord plays. CHORD = all together (spread by STRUM), SLOP = each note late by a random
  * part of STRUM, ARP = one note at a time at RATE, HARP = up four octaves at a quarter of RATE, PATTERN = the
@@ -150,6 +155,17 @@ typedef struct {
     unsigned press_n, press_at[128];
     unsigned char in_vel[128];
     atomic_int learn;            /* PAD 1 NOTE LEARN pressed: the next note-on sets PAD 1 NOTE */
+    /* controls sent: echoes to swallow per channel, kind and value, and when the last went out */
+    unsigned char ctl_pend[16][CK_N][128];
+    long ctl_at[16][CK_N];
+    /* note-offs (kind 0) and zero-value CCs (kind 1, n = controller) the port refused (its reader's queue full):
+     * sent again, in order, at the start of the next block */
+    struct { unsigned char kind, ch, n; } outq[OUTQ_N];
+    int outq_n;
+    unsigned out_drops;          /* notes lost on the port since the last ALL OFF (status line) */
+    unsigned used_ch;            /* bit ch: a note or control went out on it since the last all-off burst */
+    int out_dirty;               /* something went out since the last all-off burst */
+    float fade;                  /* the preview synth's output gain: ramps to 0 over one block when it is switched off */
     int learned;                 /* PAD 1 NOTE was set by a learn: tell the host (mpc_engine_changed) */
 } inst_t;
 
@@ -181,14 +197,84 @@ static int flats(const inst_t *s) { int m = source_mode(s); return key_uses_flat
 #define ECHO_FRAMES ((long)ECHO_MS * SR / 1000)
 #define LATE_FRAMES ((long)LATE_MS * SR / 1000)
 
-/* every note out goes through here, so the echo filter knows what may come back */
-static void send(inst_t *s, int ch, int n, int vel) {
+static int retryable(int r) { return r == -EAGAIN || r == -ENOMEM; }
+
+/* a note went out: the echo filter counts it */
+static void sent_note(inst_t *s, int ch, int n, int vel) {
     unsigned char *pend = vel ? s->pend_on[ch] : s->pend_off[ch];
     long *at = vel ? s->on_at[ch] : s->off_at[ch];
     if (s->now - at[n] > LATE_FRAMES) pend[n] = 0;   /* the earlier ones never came back (port not enabled) */
     if (pend[n] < 255) pend[n]++;
     at[n] = s->now;
-    seq_out_note(ch, n, vel);
+}
+
+static void sent_ctl(inst_t *s, int ch, int kind, int bin) {
+    if (s->now - s->ctl_at[ch][kind] > LATE_FRAMES) memset(s->ctl_pend[ch][kind], 0, 128);
+    if (s->ctl_pend[ch][kind][bin] < 255) s->ctl_pend[ch][kind][bin]++;
+    s->ctl_at[ch][kind] = s->now;
+}
+
+static int kind_of_cc(int cc) { return cc == 1 ? CK_MOD : cc == 64 ? CK_PEDAL : cc == 120 ? CK_SOUND_OFF : CK_NOTES_OFF; }
+
+static void queue_out(inst_t *s, int kind, int ch, int n) {
+    if (s->outq_n == OUTQ_N) { if (!kind) s->out_drops++; return; }
+    s->outq[s->outq_n].kind = (unsigned char)kind;
+    s->outq[s->outq_n].ch = (unsigned char)ch;
+    s->outq[s->outq_n].n = (unsigned char)n;
+    s->outq_n++;
+}
+
+/* send again what the port refused, oldest first, up to the first refusal (one try per block while it stays full) */
+static void retry_out(inst_t *s) {
+    int k = 0, w = 0;
+    for (; k < s->outq_n; k++) {
+        int ch = s->outq[k].ch, n = s->outq[k].n;
+        int r = s->outq[k].kind ? seq_out_ctl(ch, SEQ_CTL_CC, n, 0) : seq_out_note(ch, n, 0);
+        if (r < 0 && retryable(r)) break;
+        if (r < 0) { if (!s->outq[k].kind) s->out_drops++; continue; }
+        if (s->outq[k].kind) sent_ctl(s, ch, kind_of_cc(n), 0);
+        else sent_note(s, ch, n, 0);
+    }
+    for (; k < s->outq_n; k++) s->outq[w++] = s->outq[k];
+    s->outq_n = w;
+}
+
+/* every note out goes through here, so the echo filter knows what may come back. A note-off the port refuses
+ * is queued and sent at the next block (a lost off hangs the note on the instrument); a refused note-on is lost. */
+static void send(inst_t *s, int ch, int n, int vel) {
+    s->used_ch |= 1u << ch;
+    s->out_dirty = 1;
+    if (vel && s->outq_n) {   /* an off still queued for this note must not come after the new on and end it */
+        retry_out(s);
+        int w = 0;
+        for (int k = 0; k < s->outq_n; k++)
+            if (s->outq[k].kind || s->outq[k].ch != ch || s->outq[k].n != n) s->outq[w++] = s->outq[k];
+        s->outq_n = w;
+    }
+    int r = seq_out_note(ch, n, vel);
+    if (r >= 0) sent_note(s, ch, n, vel);
+    else if (!vel && retryable(r)) queue_out(s, 0, ch, n);
+    else s->out_drops++;
+}
+
+/* a control out (CC: param = controller; BEND: value -8192..8191; PRESSURE). A refused zero CC (pedal up, all off)
+ * is queued as a note-off is: a lost pedal up hangs every note under it. */
+static void send_ctl(inst_t *s, int ch, int type, int param, int value) {
+    int kind = type == SEQ_CTL_BEND ? CK_BEND : type == SEQ_CTL_PRESSURE ? CK_PRESS : kind_of_cc(param);
+    s->used_ch |= 1u << ch;
+    s->out_dirty = 1;
+    int r = seq_out_ctl(ch, type, param, value);
+    if (r >= 0) sent_ctl(s, ch, kind, type == SEQ_CTL_BEND ? (value + 8192) >> 7 : value);
+    else if (type == SEQ_CTL_CC && !value && retryable(r)) queue_out(s, 1, ch, param);
+}
+
+/* a control coming in that is our own coming back (the port is a track input): swallow it, once per one sent, as
+ * notes are (see echoed()). Otherwise a pedal or wheel would be sent again on every round trip. */
+static int ctl_echoed(inst_t *s, int ch, int kind, int bin) {
+    unsigned char *pend = &s->ctl_pend[ch][kind][bin];
+    if (!*pend || s->now - s->ctl_at[ch][kind] > (ch == s->in_ch ? ECHO_FRAMES : LATE_FRAMES)) return 0;
+    (*pend)--;
+    return 1;
 }
 
 /* an incoming note that is our own coming back (same channel and note, moments later): swallow it, once per
@@ -227,13 +313,13 @@ static void note_on(inst_t *s, int ch, int n, int vel) {
     if (s->ref[ch][n]) send(s, ch, n, 0);   /* retrigger a note two chords share */
     if (s->ref[ch][n] < 255) s->ref[ch][n]++;
     send(s, ch, n, vel);
-    if (synth_on(s)) synth_note(&s->synth, n, vel);
+    if (synth_on(s)) synth_note(&s->synth, ch, n, vel);
 }
 
 static void note_off(inst_t *s, int ch, int n) {
     if (s->ref[ch][n] && --s->ref[ch][n] == 0) {
         send(s, ch, n, 0);
-        synth_note(&s->synth, n, 0);
+        synth_note(&s->synth, ch, n, 0);
     }
 }
 
@@ -696,10 +782,17 @@ static void *create(const char *dir) {
     atomic_store(&s->text_idx, 0);
     synth_reset(&s->synth);
     s->lim = 1.0f;
+    s->fade = 1.0f;
     return s;
 }
 
-static void panic(inst_t *s) {
+/* ALL OFF (all = 1, the button) or an all notes / sound off coming in or the instance going (all = 0). Ends every
+ * chord and note, then sends sustain off, all notes off and all sound off: on all 16 channels for the button, so it
+ * also clears notes this instance lost track of (a dropped note-off, a channel changed, another instance); otherwise
+ * only on the channels this instance used, and only if anything went out since the last time (MPC may send all
+ * notes off on every channel at once, and the port is shared with other instances). */
+static void panic(inst_t *s, int all) {
+    s->out_drops = 0;
     for (int id = 0; id < NUM_IDS; id++) s->held[id].active = 0;
     s->seq_id = -1;
     memset(s->thru_ch, -1, sizeof s->thru_ch);
@@ -714,6 +807,16 @@ static void panic(inst_t *s) {
     for (int ch = 0; ch < 16; ch++)
         for (int n = 0; n < 128; n++)
             if (s->ref[ch][n]) { s->ref[ch][n] = 0; send(s, ch, n, 0); }
+    if (!all && !s->out_dirty) return;
+    unsigned chs = all ? 0xffffu : s->used_ch;
+    for (int ch = 0; ch < 16; ch++)
+        if (chs & (1u << ch)) {
+            send_ctl(s, ch, SEQ_CTL_CC, 64, 0);
+            send_ctl(s, ch, SEQ_CTL_CC, 123, 0);
+            send_ctl(s, ch, SEQ_CTL_CC, 120, 0);
+        }
+    s->used_ch = 0;
+    s->out_dirty = 0;
 }
 
 /* PLAY FROM, PAD BUTTONS, PAD 1 NOTE or the split changed: what a note still down does on its note-off may
@@ -790,7 +893,7 @@ static void learn_pad(inst_t *s, int note) {
 
 static void destroy(void *inst) {
     inst_t *s = inst;
-    panic(s);
+    panic(s, 0);
     seq_out_release();
     free(s);
 }
@@ -799,7 +902,23 @@ static void midi(void *inst, const uint8_t *msg, int len) {
     inst_t *s = inst;
     if (len < 3) return;
     int st = msg[0] & 0xf0, note = msg[1] & 127, vel = msg[2] & 127;
-    if (st == 0xb0 && (note == 123 || note == 120)) { panic(s); return; }   /* all notes / sound off */
+    int ich = msg[0] & 15;
+    if (st == 0xb0 && (note == 123 || note == 120)) {   /* all notes / sound off, unless it is our own ALL OFF back */
+        if (!ctl_echoed(s, ich, note == 120 ? CK_SOUND_OFF : CK_NOTES_OFF, 0)) panic(s, 0);
+        return;
+    }
+    /* the mod wheel, sustain pedal, channel pressure and pitch bend go on to the port, on MIDI CH (and BASS CH), so
+     * the instrument there feels them. The preview synth ignores them. Their echoes are swallowed as notes' are. */
+    if ((st == 0xb0 && (note == 1 || note == 64)) || st == 0xd0 || st == 0xe0) {
+        int type = st == 0xb0 ? SEQ_CTL_CC : st == 0xd0 ? SEQ_CTL_PRESSURE : SEQ_CTL_BEND;
+        int kind = st == 0xb0 ? kind_of_cc(note) : st == 0xd0 ? CK_PRESS : CK_BEND;
+        int value = st == 0xd0 ? note : st == 0xe0 ? (vel << 7 | note) - 8192 : vel;
+        if (ctl_echoed(s, ich, kind, st == 0xe0 ? (value + 8192) >> 7 : value)) return;
+        int ch = clampi(s->p[P_CHANNEL], 1, 16) - 1, bass = s->p[P_BASS_CH] ? clampi(s->p[P_BASS_CH], 1, 16) - 1 : ch;
+        send_ctl(s, ch, type, note, value);
+        if (bass != ch) send_ctl(s, bass, type, note, value);
+        return;
+    }
     if (st != 0x90 && st != 0x80) return;
     poll_reset(s);   /* a settings change just before this note: apply it first */
     int on = st == 0x90 && vel > 0;
@@ -855,7 +974,8 @@ static void midi(void *inst, const uint8_t *msg, int len) {
 static void render(void *inst, int16_t *out, int frames) {
     inst_t *s = inst;
     unsigned taps = atomic_exchange(&s->taps, 0);
-    if (taps & (1u << TAP_PANIC)) panic(s);
+    if (s->outq_n) retry_out(s);   /* note-offs the port refused last time go first */
+    if (taps & (1u << TAP_PANIC)) panic(s, 1);
     if (taps & (1u << TAP_RESET)) reset_input(s);
     if (taps & (1u << TAP_STOP))   /* the transport stopped: a latched arp, harp or pattern stops with it */
         for (int id = 0; id < NUM_IDS; id++)
@@ -880,7 +1000,12 @@ static void render(void *inst, int16_t *out, int frames) {
     check_clash(s);
     s->now += frames;
     memset(out, 0, frames * 2 * sizeof *out);
-    if (!synth_on(s)) { synth_all_off(&s->synth); return; }
+    /* switched off (or muted by PREVIEW AUTO): fade out over this block, then stop the voices, so it doesn't click */
+    int on = synth_on(s);
+    if (!on && s->fade <= 0.0f) return;
+    if (!on) synth_all_off(&s->synth);
+    float g0 = s->fade, g1 = on ? 1.0f : 0.0f;
+    s->fade = g1;
     for (int done = 0; done < frames;) {
         int n = frames - done > 128 ? 128 : frames - done;
         memset(s->mix, 0, sizeof s->mix);
@@ -891,12 +1016,14 @@ static void render(void *inst, int16_t *out, int frames) {
             float l = s->mix[2 * f], r = s->mix[2 * f + 1], a = fabsf(l) > fabsf(r) ? fabsf(l) : fabsf(r);
             s->lim += (1.0f - s->lim) * LIM_RELEASE;
             if (a * s->lim > LIM_CEIL) s->lim = LIM_CEIL / a;
-            l *= s->lim; r *= s->lim;
+            float g = g0 + (g1 - g0) * (float)(done + f + 1) / (float)frames;
+            l *= s->lim * g; r *= s->lim * g;
             out[2 * (done + f)] = (int16_t)lrintf((l > 1.0f ? 1.0f : l < -1.0f ? -1.0f : l) * 32767.0f);
             out[2 * (done + f) + 1] = (int16_t)lrintf((r > 1.0f ? 1.0f : r < -1.0f ? -1.0f : r) * 32767.0f);
         }
         done += n;
     }
+    if (!on) synth_stop(&s->synth);
 }
 
 static int find_param(const char *key) {
@@ -1023,6 +1150,7 @@ static int get_param(void *inst, const char *key, char *buf, int len) {
     }
     if (!strcmp(key, "status")) {
         if (s->echo_clash) return snprintf(buf, len, "%s CH = KEYS: CHANGE", clash_is_bass(s) ? "BASS" : "MIDI") + 1;
+        if (s->out_drops) return snprintf(buf, len, "MIDI OUT: %u LOST, PRESS ALL OFF", s->out_drops > 999 ? 999 : s->out_drops) + 1;
         return snprintf(buf, len, "%s", s->echo_seen && s->port_ok ? "MIDI OUT: PORT ON IN MPC" : seq_out_status()) + 1;
     }
     if (!strcmp(key, "bass_ch_name")) {   /* the bass on the channel the keys come in on: MPC would merge its echo */

@@ -2,11 +2,13 @@
  * capture sink). Built and run by vst/test.sh under ASan/UBSan. Exit 1 on failure. */
 #include "theory.h"
 #include "seq_out.h"
+#include "synth.h"
 #include "engine.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <errno.h>
 #ifdef HAVE_ALSA
 #include <alsa/asoundlib.h>
 #include <stddef.h>
@@ -1709,7 +1711,10 @@ static void test_setup_traps(void) {
     send(e, s, 0x90, 36, 100);
     CHECK(peak_of(e, s, 20) > 1000, "preview synth plays before any echo");
     send(e, s, 0x91, 48, 100);   /* the echo of C3 on channel 2 */
-    CHECK(peak_of(e, s, 4) == 0, "an echo mutes it at once");
+    e->render(s, blk, 128);   /* the muting block fades out (no click), and it is silent from the next block on */
+    { long pk = 0; for (int i = 0; i < 256; i++) if (labs(blk[i]) > pk) pk = labs(blk[i]);
+      CHECK(pk > 300 && labs(blk[254]) < 100 && labs(blk[255]) < 100, "an echo fades it out over one block (peak %ld, end %d)", pk, blk[254]); }
+    CHECK(peak_of(e, s, 4) == 0, "an echo mutes it from the next block");
     e->get_param(s, "output", b2, sizeof b2); CHECK(!strcmp(b2, "MIDI OUT CH 2, PORT ON (PREVIEW AUTO OFF)"), "output says so '%s'", b2);
     send(e, s, 0x80, 36, 0); run(e, s, 1);
     e->set_param(s, "panic", "1"); run(e, s, 1);
@@ -1742,10 +1747,205 @@ static void test_setup_traps(void) {
     e->destroy(s);
 }
 
+/* ---- output robustness: controls out, ALL OFF on the port, refused sends, the preview synth's voices ---- */
+static int cv_n, cv[512][4];
+static void ctl_sink(int ch, int type, int param, int value) {
+    if (cv_n < 512) { cv[cv_n][0] = ch; cv[cv_n][1] = type; cv[cv_n][2] = param; cv[cv_n][3] = value; cv_n++; }
+}
+static int ctl_count(int ch, int type, int param, int value) {   /* ch/param/value -1 = any */
+    int n = 0;
+    for (int i = 0; i < cv_n; i++)
+        n += (ch < 0 || cv[i][0] == ch) && cv[i][1] == type && (param < 0 || cv[i][2] == param) && (value < 0 || cv[i][3] == value);
+    return n;
+}
+static double synth_rms(synth_t *sy, int blocks) {
+    float o[256];
+    double acc = 0;
+    for (int b = 0; b < blocks; b++) {
+        memset(o, 0, sizeof o);
+        synth_render(sy, o, 128, 1.0f);
+        for (int i = 0; i < 256; i++) acc += (double)o[i] * o[i];
+    }
+    return sqrt(acc / (256.0 * blocks));
+}
+static int voices_on(const synth_t *sy, int ch, int note) {
+    int n = 0;
+    for (int i = 0; i < SYNTH_VOICES; i++) n += sy->v[i].stage && sy->v[i].note == note && (ch < 0 || sy->v[i].ch == ch);
+    return n;
+}
+
+static void test_output(void) {
+    const mpc_engine_t *e = mpc_engine();
+    char buf[256];
+    seq_out_set_sink(sink);
+    seq_out_set_ctl_sink(ctl_sink);
+    void *s = e->create(NULL);
+    run(e, s, 200);
+
+    /* ALL OFF: sustain off, all notes off and all sound off on every channel, after the offs of what sounds */
+    send(e, s, 0x90, 36, 100); run(e, s, 1);
+    ev_n = cv_n = 0;
+    e->set_param(s, "panic", "1"); run(e, s, 1);
+    CHECK(offs() == 4 && ons() == 0, "ALL OFF ends the chord (%d off)", offs());
+    CHECK(ctl_count(-1, SEQ_CTL_CC, 123, 0) == 16 && ctl_count(-1, SEQ_CTL_CC, 120, 0) == 16 && ctl_count(-1, SEQ_CTL_CC, 64, 0) == 16 &&
+          cv_n == 48, "ALL OFF sends CC64=0, CC123 and CC120 on 16 channels (%d events)", cv_n);
+    { int chs = 0; for (int i = 0; i < cv_n; i++) if (cv[i][2] == 123) chs |= 1 << cv[i][0]; CHECK(chs == 0xffff, "CC123 on every channel (%x)", chs); }
+    CHECK(cv[0][2] == 64 && cv[1][2] == 123 && cv[2][2] == 120, "pedal up first, then all notes off, all sound off");
+    /* those come back through the port: no second ALL OFF, and a chord played meanwhile keeps sounding */
+    send(e, s, 0x90, 37, 100); run(e, s, 1);
+    ev_n = cv_n = 0;
+    for (int ch = 0; ch < 16; ch++) { send(e, s, 0xb0 | ch, 64, 0); send(e, s, 0xb0 | ch, 123, 0); send(e, s, 0xb0 | ch, 120, 0); }
+    run(e, s, 1);
+    CHECK(ev_n == 0 && cv_n == 0, "our own ALL OFF echoed back does nothing (%d notes, %d controls)", ev_n, cv_n);
+    send(e, s, 0x80, 37, 0); run(e, s, 1);
+    /* an all notes off from MPC: only the channels this instance used, and only once if it comes on every channel */
+    run(e, s, 1000);   /* past the echo window */
+    send(e, s, 0x90, 36, 100); run(e, s, 1);
+    ev_n = cv_n = 0;
+    for (int ch = 0; ch < 16; ch++) send(e, s, 0xb0 | ch, 123, 0);
+    run(e, s, 1);
+    CHECK(offs() == 4, "an incoming all notes off ends the chord (%d)", offs());
+    CHECK(cv_n == 3 && ctl_count(1, SEQ_CTL_CC, 123, 0) == 1, "and clears only MIDI CH 2, once (%d controls)", cv_n);
+    run(e, s, 1000);
+    cv_n = 0;
+    send(e, s, 0xb0, 123, 0); run(e, s, 1);
+    CHECK(cv_n == 0, "nothing sent since: no burst (%d)", cv_n);
+
+    /* the mod wheel, pedal, bend and pressure go on to MIDI CH; the preview synth and the chords ignore them */
+    ev_n = cv_n = 0;
+    send(e, s, 0xb0, 1, 90); send(e, s, 0xb0, 64, 127); send(e, s, 0xe0, 0x00, 0x60); send(e, s, 0xd0, 77, 0);
+    run(e, s, 1);
+    CHECK(cv_n == 4 && ctl_count(1, SEQ_CTL_CC, 1, 90) == 1 && ctl_count(1, SEQ_CTL_CC, 64, 127) == 1 &&
+          ctl_count(1, SEQ_CTL_BEND, -1, 0x60 * 128 - 8192) == 1 && ctl_count(1, SEQ_CTL_PRESSURE, -1, 77) == 1,
+          "CC1, CC64, bend and pressure forwarded on ch 2 (%d)", cv_n);
+    CHECK(ev_n == 0, "and play no notes (%d)", ev_n);
+    /* their echoes come back on ch 2: swallowed, not sent again (a loop otherwise) */
+    cv_n = 0;
+    send(e, s, 0xb1, 1, 90); send(e, s, 0xb1, 64, 127); send(e, s, 0xe1, 0x00, 0x60); send(e, s, 0xd1, 77, 0);
+    run(e, s, 1);
+    CHECK(cv_n == 0, "forwarded controls' echoes are swallowed (%d)", cv_n);
+    send(e, s, 0xb0, 1, 90); run(e, s, 1);
+    CHECK(cv_n == 1, "the same wheel value from the keys again goes out (%d)", cv_n);
+    /* with a BASS CH the bass gets them too */
+    e->set_param(s, "bass_ch", "3");
+    cv_n = 0;
+    send(e, s, 0xb0, 64, 0); run(e, s, 1);
+    CHECK(cv_n == 2 && ctl_count(1, SEQ_CTL_CC, 64, 0) == 1 && ctl_count(2, SEQ_CTL_CC, 64, 0) == 1, "pedal up on MIDI CH and BASS CH (%d)", cv_n);
+    e->set_param(s, "bass_ch", "0");
+
+    /* a note-off the port refuses (its reader's queue full) is sent at the next block */
+    send(e, s, 0x90, 36, 100); run(e, s, 1);
+    ev_n = 0;
+    seq_out_test_fail(1, -EAGAIN);
+    send(e, s, 0x80, 36, 0);
+    CHECK(offs() == 3, "one off refused (%d sent)", offs());
+    run(e, s, 1);
+    CHECK(offs() == 4, "and sent at the next block (%d)", offs());
+    e->get_param(s, "status", buf, sizeof buf); CHECK(!strstr(buf, "LOST"), "a retried off is not lost '%s'", buf);
+    /* refused for a while: one try per block until it goes, nothing lost */
+    send(e, s, 0x90, 36, 100); run(e, s, 1);
+    ev_n = 0;
+    seq_out_test_fail(6, -EAGAIN);
+    send(e, s, 0x80, 36, 0);
+    CHECK(offs() == 0, "four offs refused (%d)", offs());
+    run(e, s, 1); CHECK(offs() == 0, "still refused (%d)", offs());   /* fails 5 and 6: one try per block */
+    run(e, s, 1); CHECK(offs() == 0, "still refused (%d)", offs());
+    run(e, s, 1); CHECK(offs() == 4, "then all four go (%d)", offs());
+    /* a queued off of a note played again goes before the new on, never after it */
+    send(e, s, 0x90, 36, 100); run(e, s, 1);
+    ev_n = 0;
+    seq_out_test_fail(1, -EAGAIN);
+    send(e, s, 0x80, 36, 0);
+    CHECK(offs() == 3 && find_on(48) < 0, "C3's off refused (%d offs)", offs());
+    send(e, s, 0x90, 36, 100);
+    run(e, s, 1);
+    int off_at = -1, on_at = -1;
+    for (int i = 0; i < ev_n; i++) { if (ev[i][1] == 48 && !ev[i][2] && off_at < 0) off_at = i; if (ev[i][1] == 48 && ev[i][2] && on_at < 0) on_at = i; }
+    CHECK(off_at >= 0 && on_at > off_at, "the queued off of C3 goes before its new on (off %d, on %d)", off_at, on_at);
+    run(e, s, 2);
+    int c3 = 0, last = -1; for (int i = 0; i < ev_n; i++) if (ev[i][1] == 48) { c3 += ev[i][2] ? 1 : -1; last = ev[i][2]; }
+    CHECK(c3 == 0 && last > 0, "C3: one off, then one on, and it sounds (%d, last %d)", c3, last);
+    /* still refused when the note plays again: the queued off is dropped, so it can't end the new note later */
+    ev_n = 0;
+    seq_out_test_fail(1, -EAGAIN);
+    send(e, s, 0x80, 36, 0);
+    send(e, s, 0x90, 36, 100);
+    seq_out_test_fail(2, -EAGAIN);   /* the block's retry and the retry before C3's on */
+    run(e, s, 3);
+    c3 = 0; last = -1; for (int i = 0; i < ev_n; i++) if (ev[i][1] == 48) { c3++; last = ev[i][2]; }
+    CHECK(c3 == 1 && last > 0, "C3's stale off never follows its new on (%d events, last %d)", c3, last);
+    send(e, s, 0x80, 36, 0); run(e, s, 1);
+    /* a refused note-on is lost: the status line says so until ALL OFF */
+    seq_out_test_fail(1, -EAGAIN);
+    send(e, s, 0x90, 36, 100); run(e, s, 1);
+    e->get_param(s, "status", buf, sizeof buf); CHECK(!strcmp(buf, "MIDI OUT: 1 LOST, PRESS ALL OFF"), "drops on the status line '%s'", buf);
+    CHECK(strlen(buf) <= 47, "fits");
+    e->set_param(s, "panic", "1"); run(e, s, 1);
+    e->get_param(s, "status", buf, sizeof buf); CHECK(!strstr(buf, "LOST"), "ALL OFF clears it '%s'", buf);
+    /* a refused zero CC (pedal up) is retried too */
+    run(e, s, 200);   /* past the window in which ALL OFF's own pedal up could come back */
+    cv_n = 0;
+    seq_out_test_fail(1, -EAGAIN);
+    send(e, s, 0xb0, 64, 0);
+    CHECK(cv_n == 0, "pedal up refused");
+    run(e, s, 1);
+    CHECK(ctl_count(1, SEQ_CTL_CC, 64, 0) == 1, "and sent at the next block (%d)", cv_n);
+
+    /* PREVIEW SYNTH switched off while a chord sounds: it fades over one block, no click, then stays silent */
+    e->set_param(s, "sound", "1");
+    send(e, s, 0x90, 36, 127); run(e, s, 20);
+    e->set_param(s, "sound", "0");
+    e->render(s, blk, 128);
+    long jump = 0, pk = 0;
+    for (int i = 2; i < 256; i += 2) { if (labs(blk[i] - blk[i - 2]) > jump) jump = labs(blk[i] - blk[i - 2]); if (labs(blk[i]) > pk) pk = labs(blk[i]); }
+    CHECK(pk > 1000 && labs(blk[254]) < 100, "switching the preview off fades it (peak %ld, end %d)", pk, blk[254]);
+    CHECK(peak_of(e, s, 5) == 0, "silent after the fade");
+    e->set_param(s, "sound", "1");
+    CHECK(peak_of(e, s, 5) == 0, "switched back on, the old voices don't come back");
+    send(e, s, 0x80, 36, 0); run(e, s, 1);
+    e->destroy(s);
+    seq_out_set_ctl_sink(NULL);
+
+    /* the synth: a bass held on ch 3 survives the same pitch let go on ch 2 */
+    synth_t sy;
+    synth_reset(&sy);
+    synth_note(&sy, 2, 36, 100);
+    double alone = synth_rms(&sy, 40);
+    synth_reset(&sy);
+    synth_note(&sy, 2, 36, 100);
+    synth_note(&sy, 1, 36, 100);
+    CHECK(voices_on(&sy, -1, 36) == 2, "one voice per channel (%d)", voices_on(&sy, -1, 36));
+    synth_rms(&sy, 10);
+    synth_note(&sy, 1, 36, 0);
+    synth_rms(&sy, 400);   /* ch 2's voice gone */
+    double after = synth_rms(&sy, 40);
+    synth_reset(&sy);
+    synth_note(&sy, 2, 36, 100);
+    synth_rms(&sy, 410);
+    alone = synth_rms(&sy, 40);
+    CHECK(fabs(after - alone) < 0.02 * alone && after > 0.01, "ch 3's bass keeps sounding (rms %.4f, alone %.4f)", after, alone);
+    /* a note played again during its own release takes its own voice, not another note's quieter tail */
+    synth_reset(&sy);
+    synth_note(&sy, 1, 64, 100); synth_rms(&sy, 5); synth_note(&sy, 1, 64, 0); synth_rms(&sy, 30);
+    synth_note(&sy, 1, 60, 100); synth_rms(&sy, 5); synth_note(&sy, 1, 60, 0); synth_rms(&sy, 2);   /* 64's tail is the quieter one */
+    CHECK(voices_on(&sy, 1, 60) == 1 && voices_on(&sy, 1, 64) == 1, "both tails still sounding");
+    synth_note(&sy, 1, 60, 100);
+    CHECK(voices_on(&sy, 1, 60) == 1 && voices_on(&sy, 1, 64) == 1, "retrigger reuses its voice (60: %d, 64: %d)",
+          voices_on(&sy, 1, 60), voices_on(&sy, 1, 64));
+    /* free voices are used before a releasing one is stolen */
+    synth_reset(&sy);
+    synth_note(&sy, 1, 64, 100); synth_rms(&sy, 5); synth_note(&sy, 1, 64, 0); synth_rms(&sy, 2);
+    synth_note(&sy, 1, 67, 100);
+    CHECK(voices_on(&sy, 1, 64) == 1 && voices_on(&sy, 1, 67) == 1, "a free voice before a release tail");
+}
+
 int main(void) {
 #ifdef HAVE_ALSA
     CHECK(sizeof(snd_seq_event_t) == 28, "snd_seq_event_t is %zu bytes", sizeof(snd_seq_event_t));
     CHECK(offsetof(snd_seq_event_t, data.note.note) == 17, "note offset");
+    CHECK(offsetof(snd_seq_event_t, data.control.channel) == 16 && offsetof(snd_seq_event_t, data.control.param) == 20 &&
+          offsetof(snd_seq_event_t, data.control.value) == 24, "control offsets");
+    CHECK(SND_SEQ_EVENT_CONTROLLER == 10 && SND_SEQ_EVENT_CHANPRESS == 12 && SND_SEQ_EVENT_PITCHBEND == 13, "control event types");
     CHECK(SND_SEQ_EVENT_NOTEON == 6 && SND_SEQ_ADDRESS_SUBSCRIBERS == 254 && SND_SEQ_QUEUE_DIRECT == 253 &&
           SND_SEQ_PORT_CAP_SUBS_READ == 32 && SND_SEQ_PORT_TYPE_APPLICATION == (1 << 20), "ALSA constants");
 #endif
@@ -1761,6 +1961,7 @@ int main(void) {
     test_theory_engine();
     test_synth_load();
     test_setup_traps();
+    test_output();
     printf("%s\n", fails ? "FAILED" : "PASSED");
     return fails ? 1 : 0;
 }

@@ -30,26 +30,32 @@ void synth_reset(synth_t *s) {
     memset(s, 0, sizeof *s);
 }
 
-void synth_note(synth_t *s, int note, int vel) {
+void synth_note(synth_t *s, int ch, int note, int vel) {
     if (vel <= 0) {
         for (int i = 0; i < SYNTH_VOICES; i++)
-            if (s->v[i].stage && s->v[i].stage != 3 && s->v[i].note == note) s->v[i].stage = 3;
+            if (s->v[i].stage && s->v[i].stage != 3 && s->v[i].note == note && s->v[i].ch == ch) s->v[i].stage = 3;
         return;
     }
-    /* the same note again retriggers its voice; else a free voice; else the quietest releasing one; else the
-     * oldest. A taken voice keeps its phase and level and glides from there (the attack starts at its level),
-     * so stealing never jumps the waveform: a jump to zero clicked. */
+    /* the same note on the same channel again retriggers its voice; only if there is none, a free voice; else the
+     * quietest releasing one; else the oldest. A taken voice keeps its phase and level and glides from there (the
+     * attack starts at its level), so stealing never jumps the waveform: a jump to zero clicked. */
     int pick = -1;
-    for (int i = 0; i < SYNTH_VOICES && pick < 0; i++) if (s->v[i].stage && s->v[i].note == note) pick = i;
-    for (int i = 0; i < SYNTH_VOICES && pick < 0; i++) if (!s->v[i].stage) pick = i;
-    for (int i = 0; i < SYNTH_VOICES; i++)
-        if (s->v[i].stage == 3 && (pick < 0 || (s->v[pick].stage == 3 && s->v[i].env < s->v[pick].env))) pick = i;
+    for (int i = 0; i < SYNTH_VOICES && pick < 0; i++) if (s->v[i].stage && s->v[i].note == note && s->v[i].ch == ch) pick = i;
+    if (pick < 0) {
+        for (int i = 0; i < SYNTH_VOICES && pick < 0; i++) if (!s->v[i].stage) pick = i;
+        for (int i = 0; i < SYNTH_VOICES && pick < 0; i++)
+            if (s->v[i].stage == 3) {
+                pick = i;
+                for (int j = i + 1; j < SYNTH_VOICES; j++) if (s->v[j].stage == 3 && s->v[j].env < s->v[pick].env) pick = j;
+            }
+    }
     if (pick < 0) {
         pick = 0;
         for (int i = 1; i < SYNTH_VOICES; i++) if (s->age[i] < s->age[pick]) pick = i;
     }
     synth_voice_t *v = &s->v[pick];
     if (!v->stage) { v->ph = 0; v->env = 0; }
+    v->ch = ch;
     v->note = note;
     v->stage = 1;
     v->inc = 440.0f * powf(2.0f, (note - 69) / 12.0f) / SR;
@@ -60,6 +66,10 @@ void synth_note(synth_t *s, int note, int vel) {
 
 void synth_all_off(synth_t *s) {
     for (int i = 0; i < SYNTH_VOICES; i++) if (s->v[i].stage) s->v[i].stage = 3;
+}
+
+void synth_stop(synth_t *s) {
+    for (int i = 0; i < SYNTH_VOICES; i++) { s->v[i].stage = 0; s->v[i].env = 0; }
 }
 
 void synth_render(synth_t *s, float *out, int frames, float level) {

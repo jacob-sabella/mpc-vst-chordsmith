@@ -6,7 +6,7 @@
 #define SYNTH_VOICES 24   /* four 5-note chords and a strum tail without stealing */
 
 typedef struct {
-    int note, stage;          /* stage: 0 off, 1 attack, 2 decay/sustain, 3 release */
+    int ch, note, stage;      /* a voice is one note on one channel (a bass on its own channel is its own voice); stage: 0 off, 1 attack, 2 decay/sustain, 3 release */
     float ph, inc, env, bright, gain;
 } synth_voice_t;
 
@@ -16,7 +16,8 @@ typedef struct {
 } synth_t;
 
 void synth_reset(synth_t *s);
-void synth_note(synth_t *s, int note, int vel);   /* vel 0 = release */
+void synth_note(synth_t *s, int ch, int note, int vel);   /* vel 0 = release that channel's note */
 void synth_all_off(synth_t *s);                   /* release every voice */
+void synth_stop(synth_t *s);                      /* silence every voice now (after a fade-out) */
 /* Adds into out_lr (interleaved stereo float) at level 0..1. */
 void synth_render(synth_t *s, float *out_lr, int frames, float level);

@@ -119,6 +119,17 @@ channel 2 by default (your keys play on channel 1). If you set the MIDI channel 
 output line on PLAY says `MIDI CH 1 IS THE KEYS' CHANNEL: CHANGE IT` when that happens (`BASS CH 1 …` when
 it is the bass channel that clashes). Changing either channel clears it.
 
+The mod wheel (CC1), sustain pedal (CC64), pitch bend and channel pressure from your keys go on through the
+port on MIDI CH (and on BASS CH when it is set), so the instrument feels them; the preview synth ignores them.
+Their echoes are ignored the same way as the notes'.
+
+**ALL OFF** ends every chord, then sends sustain off (CC64 = 0), all notes off (CC123) and all sound off
+(CC120) on all 16 channels of the port, so it also clears notes Chordsmith no longer knows about (a note-off
+that got lost, a channel changed while notes sounded). An all notes off that comes in from MPC sends the same
+three only on the channels this instance used, and only if anything went out since the last time. If MPC
+falls behind reading the port and refuses a note-off or a pedal up, Chordsmith sends it again at the next audio
+block. A note-on it refuses is lost; the status line then reads `MIDI OUT: n LOST, PRESS ALL OFF`.
+
 PAD 1 NOTE has to match the notes your pads send. MPC's pad modes (a scale layout, for example) send other
 notes, so set the track's pads to plain chromatic notes from PAD 1 NOTE (36 = C1 by default) for PADS and
 the pad buttons, or press LEARN on SETUP and hit pad 1: the note it sends becomes PAD 1 NOTE (the pads after it
@@ -132,6 +143,10 @@ still have to send the 15 notes above it).
   voice-led progression sounds different from before: the root is in the bass instead of whichever chord note
   was nearest.
 - Pressing the key or pad of a latched chord again stops it instead of playing it again.
+- The mod wheel, sustain pedal, pitch bend and channel pressure now reach the instrument on the port. A sustain
+  pedal held on the keys now holds the instrument's notes after a chord is let go.
+- ALL OFF and an incoming all notes off now also send CC64 = 0, CC123 and CC120 on the port. Switching the
+  preview synth off fades it out over one audio block instead of cutting it.
 
 ## Building
 
@@ -165,7 +180,7 @@ The engine is plain C on mpc-vst-plugins' generic wrapper (`wrapper/engine.h`, `
   notes, the echo filter, state). It takes the host tempo through the wrapper's `lfo_bpm` (`HAS_LFO_BPM`),
   the song position through `song_pos()` (`HAS_SONG_POS`) and the transport's play/stop through
   `transport` (`HAS_TRANSPORT`); the step clock follows docs/MIDI_TIMING.md in open-mpc.
-- `src/synth.c`: the preview synth (16 voices, sine table, no allocation on the audio thread).
+- `src/synth.c`: the preview synth (24 voices, sine table, no allocation on the audio thread).
 - `src/seq_out.c`: the ALSA port. It loads `libasound.so.2` at runtime, so building needs no ALSA headers.
   The hand-written event struct is checked against the real header in the tests.
 
