@@ -24,20 +24,24 @@ from a script: [docs/chordsmith.mp4](docs/chordsmith.mp4) (two minutes, with cap
 - **PLAY**: **PLAY FROM** picks what plays the chords (PADS, KEYS or the chord BUTTONS), and the
   **PREVIEW SYNTH** switch and the output line at the bottom say where they go ("PREVIEW SYNTH + MIDI OUT
   CH 2"). KEY + SCALE (major, minor, harmonic/melodic minor, the modes) gives eight chords: the seven
-  diatonic chords and the tonic an octave up, as triads, 7ths, 9ths, sus2 or sus4. CHORDS FROM = SET swaps
+  diatonic chords and the tonic an octave up, as triads, 7ths, 9ths, sus2 or sus4 (a sus is built on each
+  degree's root, so every pad is a real sus chord). CHORDS FROM = SET swaps
   them for one of 20 progression sets (Pop Axis, Neo Soul, Jazz ii-V-I, Lo-Fi, Trap Minor, Andalusian, …),
-  transposed to the key. CHORDS FROM = **CUSTOM** is a chord builder: eight chords of your own, one per pad
+  transposed to the key. Each set has its own mode (Minor Pop is in minor, Dorian Groove in Dorian), which
+  spells its names (Ab, Eb, Bb in C minor, not G#, D#, A#; Db7 for Jazz's tritone sub) and colours its black
+  keys. CHORDS FROM = **CUSTOM** is a chord builder: eight chords of your own, one per pad
   (and per white key with PLAY FROM = KEYS), saved with the project. Tap a tile (or step EDIT) to pick the
   pad, then step ROOT and CHORD (43 qualities, from a major triad to m11 and 13); **COPY** takes the chords
   SCALE or SET last showed (remembered with the project), as a starting point to change a chord or two. The tiles sit like the pad bank
   (pads 1-4 along the bottom, 5-8 above), numbered, or lettered C-B on the keys; a chord's tile lights while
   it sounds, whether a pad, a key or a tap played it, and tapping a lit tile plays it again. Under them, the
   PLAYED line lists the last chords, newest first, and the bottom line names what just played, note by
-  note. A note that isn't a pad (PLAY FROM = PADS) plays nothing and the bottom line says so: `NOTE 72 IS
+  note, spelled from the chord (Cdim is C Eb Gb). A note that isn't a pad (PLAY FROM = PADS) plays nothing and the bottom line says so: `NOTE 72 IS
   NOT A PAD 36-51: SET PAD 1 NOTE`. Once Chordsmith's own notes come back into its track, the output line
   adds `PORT ON`: MPC has the port enabled.
 - **VOICE**: close, drop 2, drop 3 or spread voicings, inversions, octave, a bass note, and **voice
-  leading** (each chord takes the inversion nearest the last one). Strum (0-100 ms between notes, up or
+  leading** (each chord takes the inversion nearest the last one; pad 8, the tonic an octave up, stays an
+  octave above pad 1). Strum (0-100 ms between notes, up or
   down) and played or fixed velocity.
 - **BUTTONS**: with PLAY FROM = BUTTONS, build each chord from a root and buttons, the way a chord keyboard
   works: hold a chord type (DIM, MIN, MAJ, SUS4) and any extensions (6, m7, maj7, 9) and play a root. With no
@@ -72,11 +76,16 @@ from a script: [docs/chordsmith.mp4](docs/chordsmith.mp4) (two minutes, with cap
   the MIDI channel are only on their steppers, so a brushed knob can't move them. PLAY FROM = KEYS plays chords from the MPC's keybed (MPC Key 37/61) or any MIDI keyboard on
   the track; MPCs without keys just leave it on PADS. Two key maps:
   - **WHITE KEYS**: C-B play chords 1-7 of whatever is loaded (scale or set), in any octave.
-    Each black key plays the chord to its left with more colour: a triad gets its 7th, a 7th chord its
-    9th (picked from the scale where they fit), a 9th goes back to the triad.
+    Each black key plays the chord to its left with more colour: a triad gets its 7th, a 7th or 6th chord
+    its 9th, an add9 its 7th (picked from the scale, or the set's mode, where they fit: Cm7 in Minor Pop,
+    not CmMaj7; a maj7 always takes the natural 9th). A 9th goes back to the triad, except an altered one
+    (7b9, 7#9), which stays. CUSTOM chords are coloured from their quality: b7 for minor, dominant, dim and
+    sus chords, maj7 for major ones.
   - **SCALE NOTES**: every key plays the chord built on that note in KEY/SCALE, where you play it. Keys off
-    the scale play borrowed chords: the parallel major/minor's chord (Eb, Ab, Bb in C major), the
-    Neapolitan bII, otherwise a dim7.
+    the scale play borrowed chords: in a minor-3rd scale natural minor's chord first, then the parallel
+    major's (Ab and Bb in C harmonic or melodic minor); in a major-3rd scale the other way round (Eb, Ab, Bb in
+    C major). A diminished chord is borrowed only when there is nothing else. Then the Neapolitan bII,
+    otherwise a dim7. Borrowed roots are spelled as the degree they are (bVI is Ab, #iv is F#).
   - **SPLIT**: keys below SPLIT POINT play chords, keys from it up pass straight through as single notes,
     so you can play a melody over the chords.
 

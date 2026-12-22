@@ -143,19 +143,26 @@ static const char *const NAMES[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G",
 
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
+/* slot 8 in scale mode is the tonic an octave up (a full I..vii + I on the pads): the chord here is the tonic, and
+ * play() raises it an octave after voicing, so voice leading can't pull it back down onto pad 1 */
 static void source_chord(const inst_t *s, int src, int slot, chord_t *c) {
-    if (src == SRC_CUSTOM) chord_from_quality(s->p[P_CROOT + slot], s->p[P_CQUAL + slot], c);
-    else if (src == SRC_SET) set_chord(s->p[P_KEY], clampi(s->p[P_SET], 0, NUM_CHORD_SETS - 1), slot, c);
-    else if (slot < 7) diatonic_chord(s->p[P_KEY], s->p[P_SCALE], slot, s->p[P_EXT], c);
-    else {   /* slot 8 in scale mode: the tonic an octave up, so a full I..vii + I fits the pads */
-        diatonic_chord(s->p[P_KEY], s->p[P_SCALE], 0, s->p[P_EXT], c);
-        for (int i = 0; i < c->n; i++) c->iv[i] += 12;
-    }
+    if (src == SRC_CUSTOM) {
+        chord_from_quality(s->p[P_CROOT + slot], s->p[P_CQUAL + slot], c);
+        c->spell = root_spelling(s->p[P_KEY], SCALE_MAJOR, c->root);   /* Bb, Eb in C; F# as #iv */
+    } else if (src == SRC_SET) set_chord(s->p[P_KEY], clampi(s->p[P_SET], 0, NUM_CHORD_SETS - 1), slot, c);
+    else diatonic_chord(s->p[P_KEY], s->p[P_SCALE], slot < 7 ? slot : 0, s->p[P_EXT], c);
 }
 
 static void slot_chord(const inst_t *s, int slot, chord_t *c) { source_chord(s, s->p[P_SOURCE], slot, c); }
 
-static int flats(const inst_t *s) { return key_uses_flats(s->p[P_KEY], s->p[P_SOURCE] == SRC_SCALE ? s->p[P_SCALE] : SCALE_MAJOR); }
+/* the scale CHORDS FROM is in: SCALE's, a set's own mode (Minor Pop is minor), CUSTOM none (-1) */
+static int source_mode(const inst_t *s) {
+    if (s->p[P_SOURCE] == SRC_SCALE) return s->p[P_SCALE];
+    if (s->p[P_SOURCE] == SRC_SET) return CHORD_SETS[clampi(s->p[P_SET], 0, NUM_CHORD_SETS - 1)].mode;
+    return -1;
+}
+
+static int flats(const inst_t *s) { int m = source_mode(s); return key_uses_flats(s->p[P_KEY], m < 0 ? SCALE_MAJOR : m); }
 
 #define ECHO_FRAMES ((long)ECHO_MS * SR / 1000)
 #define LATE_FRAMES ((long)LATE_MS * SR / 1000)
@@ -232,7 +239,7 @@ static void set_text(inst_t *s, const chord_t *c, const voicing_t *v, int fl) {
     len = (int)strlen(t);
     for (int i = 0; i < v->n && len < (int)sizeof s->text[0] - 8; i++)
         len += snprintf(t + len, sizeof s->text[0] - len, "%s%s%d", i ? " " : "  ",
-                        fl ? pc_name(v->note[i] % 12, 1) : NAMES[v->note[i] % 12], v->note[i] / 12 - 1);
+                        chord_note_name(c, fl, v->note[i] % 12), v->note[i] / 12 - 1);
     atomic_store(&s->text_idx, w);
     /* the PLAYED line: the chord joins the trail unless it is the one there already (a re-chord, a repeat) */
     char nm[TRAIL_LEN];
@@ -247,14 +254,16 @@ static void copy_chords(inst_t *s) {
     for (int i = 0; i < NUM_SLOTS; i++) {
         chord_t c;
         source_chord(s, s->p[P_LAST_SRC], i, &c);
+        if (c.n <= 0) continue;   /* a set shorter than eight */
         int q = quality_of(&c);
-        if (q < 0) continue;
+        if (q < 0) q = quality_index(c.n >= 3 && c.iv[1] == 3 ? "m" : "");   /* no name: its triad, never a stale slot */
         s->p[P_CROOT + i] = c.root;
         s->p[P_CQUAL + i] = q;
     }
     int w = 1 - atomic_load(&s->text_idx);
     if (s->p[P_LAST_SRC] == SRC_SET) snprintf(s->text[w], sizeof s->text[0], "COPIED: %s", CHORD_SETS[clampi(s->p[P_SET], 0, NUM_CHORD_SETS - 1)].name);
-    else snprintf(s->text[w], sizeof s->text[0], "COPIED: %s %s", pc_name(s->p[P_KEY], flats(s)), SCALE_NAMES[s->p[P_SCALE]]);
+    else snprintf(s->text[w], sizeof s->text[0], "COPIED: %s %s", pc_name(s->p[P_KEY], key_uses_flats(s->p[P_KEY], s->p[P_SCALE])),
+                  SCALE_NAMES[s->p[P_SCALE]]);
     atomic_store(&s->text_idx, w);
 }
 
@@ -533,6 +542,7 @@ static void play(inst_t *s, int id, int slot, int shift, int vel, long release_a
     chord_t c;
     s->held[id].root_kind = 0;
     slot_chord(s, slot, &c);
+    if (s->p[P_SOURCE] == SRC_SCALE && slot == 7) shift++;   /* the tonic an octave up */
     play_chord(s, id, slot, &c, shift, vel, release_at, -1);
 }
 
@@ -555,7 +565,7 @@ static void play_key(inst_t *s, int note, int vel) {
     slot = WHITE[pc];
     slot_chord(s, slot, &c);
     if (BLACK[pc]) {
-        vary_chord(&c, s->p[P_KEY], s->p[P_SOURCE] == SRC_SCALE ? s->p[P_SCALE] : SCALE_MAJOR, &v);
+        vary_chord(&c, s->p[P_KEY], source_mode(s), &v);   /* coloured in the set's mode; CUSTOM by quality */
         c = v;
     }
     play_chord(s, note, slot, &c, shift, vel, 0, -1);
@@ -907,7 +917,8 @@ static int get_param(void *inst, const char *key, char *buf, int len) {
     if (!strcmp(key, "edit_root")) return snprintf(buf, len, "%d", s->p[P_CROOT + s->p[P_EDIT]]) + 1;
     if (!strcmp(key, "edit_qual")) return snprintf(buf, len, "%d", s->p[P_CQUAL + s->p[P_EDIT]]) + 1;
     if (!strcmp(key, "edit_name")) return snprintf(buf, len, "PAD %d", s->p[P_EDIT] + 1) + 1;
-    if (!strcmp(key, "edit_root_name")) return snprintf(buf, len, "%s", pc_name(s->p[P_CROOT + s->p[P_EDIT]], flats(s))) + 1;
+    if (!strcmp(key, "edit_root_name")) return snprintf(buf, len, "%s", pc_name(s->p[P_CROOT + s->p[P_EDIT]],
+                                                                           root_spelling(s->p[P_KEY], SCALE_MAJOR, s->p[P_CROOT + s->p[P_EDIT]]) == SPELL_FLAT)) + 1;
     if (!strcmp(key, "edit_qual_name")) {
         const char *q = quality_name(s->p[P_CQUAL + s->p[P_EDIT]]);
         return snprintf(buf, len, "%s", q && *q ? q : "maj") + 1;

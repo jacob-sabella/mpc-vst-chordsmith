@@ -16,29 +16,37 @@ typedef struct {
     int n;                     /* tones; 0 = empty slot */
     int iv[MAX_TONES];         /* semitones above the root, ascending, iv[0] == 0 */
     const char *quality;       /* "m7", "maj9", ... ("" for a major triad) */
+    int spell;                 /* how its root is spelled: SPELL_KEY (the caller's flats), SPELL_SHARP, SPELL_FLAT */
 } chord_t;
+enum { SPELL_KEY, SPELL_SHARP, SPELL_FLAT };
 
 typedef struct {
     int n;                     /* notes, ascending */
     int note[MAX_VOICE];       /* MIDI 0..127 */
 } voicing_t;
 
-typedef struct { const char *name, *chords; } chord_set_t;
+/* mode: the scale the set is in on its key (Minor Pop is in minor), for its spelling and black-key colour */
+typedef struct { const char *name, *chords; int mode; } chord_set_t;
 
 extern const char *const SCALE_NAMES[NUM_SCALES];
 extern const chord_set_t CHORD_SETS[];
 extern const int NUM_CHORD_SETS;
 
-/* Degree d (0..6) of a scale on key, stacked in thirds (or sus) per ext. */
+/* Degree d (0..6) of a scale on key, stacked in thirds per ext; sus2/sus4 are built on the degree's root
+ * (0 2 7 / 0 5 7) whatever the scale's 2nd, 4th and 5th are. */
 void diatonic_chord(int key, int scale, int degree, int ext, chord_t *out);
 /* Degree (0..6) of pitch class pc in key/scale, or -1 if it isn't in the scale. */
 int scale_degree(int key, int scale, int pc);
 /* The chord a keyboard key plays in key/scale: the diatonic chord on pc, or for a note outside the scale a
- * borrowed one (the parallel major/minor's chord, the Neapolitan bII, else a dim7). Returns 1 if diatonic.
- * *flats (may be NULL): how to spell its root (a borrowed bIII is Eb in C, a #iv dim7 F#). */
+ * borrowed one (a minor-3rd scale tries natural minor, then the parallel major; a major-3rd scale the other way
+ * round; a non-diminished chord wins), else the Neapolitan bII, else a dim7. Returns 1 if diatonic.
+ * *flats (may be NULL): how to spell its root (a borrowed bVII is Bb in C, a #iv dim7 F#). */
 int key_chord(int key, int scale, int pc, int ext, chord_t *out, int *flats);
-/* c with more colour, for black keys: a triad gets its 7th, a 7th chord its 9th (both picked from the
- * key/scale where they fit), a 9th chord or bigger goes back to its triad. */
+/* c with more colour, for black keys: a triad gets its 7th, a 7th or 6th chord its 9th, an add9 its 7th
+ * (maj9, 9, m9). With a scale (>= 0) and c's root in it, the tone is picked from the scale where it fits (a maj7
+ * still takes the natural 9th first); with scale -1 (CUSTOM) or a root off the scale, from c's quality: b7 for
+ * minor, dominant, dim and sus chords, maj7 for major ones, the natural 9th first. A 9th chord or bigger goes
+ * back to its triad, unless it has an altered tone (7b9, 7#9, maj7#11), which it keeps. */
 void vary_chord(const chord_t *c, int key, int scale, chord_t *out);
 /* Slot i of chord set s transposed to key; returns 0 (n = 0) past the set's last chord. */
 int set_chord(int key, int set, int slot, chord_t *out);
@@ -54,9 +62,15 @@ int quality_of(const chord_t *c);                 /* index of c's tones in the t
 
 /* Note name of a pitch class, spelled for the key (flats in flat keys). */
 const char *pc_name(int pc, int flats);
+/* How to spell a chord root pc in key/scale (SPELL_SHARP/SPELL_FLAT): a scale note by its degree's letter,
+ * another by the usual chromatic degree (b2 b3 #4 b6 b7; raised 3rd, 6th and 7th). */
+int root_spelling(int key, int scale, int pc);
+/* The name of pitch class pc as a tone of c (root spelled flats unless c->spell says): Cdim's are C Eb Gb,
+ * D7's in F D F# A C. */
+const char *chord_note_name(const chord_t *c, int flats, int pc);
 /* Whether a key/scale is spelled with flats. */
 int key_uses_flats(int key, int scale);
-/* "Cmaj7", "F#m7b5", "-" for an empty chord. */
+/* "Cmaj7", "F#m7b5", "-" for an empty chord. flats spells the root unless c->spell does. */
 void chord_name(const chord_t *c, int flats, char *buf, int len);
 
 /* Button chords: a triad type (AUTO = the chord the key/scale gives that root) plus extension buttons.

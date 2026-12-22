@@ -51,6 +51,86 @@ static void expect_vary(int key, int scale, int ext, const char *want) {
     CHECK(!strcmp(got, want), "vary %d/%d/%d: got '%s' want '%s'", key, scale, ext, got, want);
 }
 
+static void expect_set(int key, int set, const char *want) {
+    char got[256] = "", name[32];
+    chord_t c;
+    for (int i = 0; i < NUM_SLOTS && set_chord(key, set, i, &c); i++) {
+        chord_name(&c, key_uses_flats(key, CHORD_SETS[set].mode), name, sizeof name);
+        strcat(got, i ? " " : ""); strcat(got, name);
+    }
+    CHECK(!strcmp(got, want), "set %s in %d: got '%s' want '%s'", CHORD_SETS[set].name, key, got, want);
+}
+
+/* the black key of every chord in a set, coloured in the set's mode */
+static void expect_set_vary(int key, int set, int mode, const char *want) {
+    char got[256] = "", name[32];
+    chord_t c, v;
+    for (int i = 0; i < NUM_SLOTS && set_chord(key, set, i, &c); i++) {
+        vary_chord(&c, key, mode, &v);
+        chord_name(&v, 0, name, sizeof name);
+        strcat(got, i ? " " : ""); strcat(got, name);
+    }
+    CHECK(!strcmp(got, want), "set vary %s in %d mode %d: got '%s' want '%s'", CHORD_SETS[set].name, key, mode, got, want);
+}
+
+static void expect_notes(const chord_t *c, int flats, const char *want) {
+    char got[64] = "";
+    for (int i = 0; i < c->n; i++) { strcat(got, i ? " " : ""); strcat(got, chord_note_name(c, flats, c->root + c->iv[i])); }
+    CHECK(!strcmp(got, want), "notes: got '%s' want '%s'", got, want);
+}
+
+static int set_index(const char *name) {
+    for (int i = 0; i < NUM_CHORD_SETS; i++) if (!strcmp(CHORD_SETS[i].name, name)) return i;
+    CHECK(0, "no set %s", name);
+    return 0;
+}
+
+static void test_spelling_theory(void) {
+    int minor_pop = set_index("Minor Pop"), trap = set_index("Trap Minor"), phryg = set_index("Phrygian Dark");
+    int jazz = set_index("Jazz ii-V-I"), lofi = set_index("Lo-Fi");
+    CHECK(CHORD_SETS[minor_pop].mode == SCALE_MINOR && CHORD_SETS[set_index("Dorian Groove")].mode == SCALE_DORIAN &&
+          CHORD_SETS[phryg].mode == SCALE_PHRYGIAN && CHORD_SETS[jazz].mode == SCALE_MAJOR, "set modes");
+    /* sets spelled for their mode: C minor reads Ab Eb Bb, not G# D# A#; D# minor keeps its sharps */
+    expect_set(0, minor_pop, "Cm Ab Eb Bb Fm Gm Cm7 Bbadd9");
+    expect_set(7, minor_pop, "Gm Eb Bb F Cm Dm Gm7 Fadd9");
+    expect_set(3, minor_pop, "D#m B F# C# G#m A#m D#m7 C#add9");
+    expect_set(2, jazz, "Em9 A13 Dmaj9 Bm9 F#m7 B7b9 E9 Eb7");
+    /* black keys in the set's mode: Cm7 not CmMaj7, Abmaj9 not Abmaj7#9, add9 -> 9, 7b9 kept */
+    expect_set_vary(0, minor_pop, SCALE_MINOR, "Cm7 Abmaj7 Ebmaj7 Bb7 Fm7 Gm7 Cm9 Bb9");
+    expect_set_vary(0, trap, SCALE_MINOR, "Cm7 Abmaj9 Gm7 Cm9 Fm9 Dbmaj9 Bb7 G7b9");
+    expect_set_vary(0, phryg, SCALE_PHRYGIAN, "Cm7 Dbmaj7 Bb7 Cm7b9 Dbmaj9 Fm9 Bbm7 Eb7");
+    /* off the mode (Lo-Fi's bVI in major): from the quality, so a maj7 takes the natural 9th */
+    expect_set_vary(0, lofi, SCALE_MAJOR, "Dm Gsus4 Cmaj9 Am9 Fmaj9 Em7b9 Abmaj9 G7b9");
+    /* CUSTOM (no scale): b7 for minor, dominant, dim and sus, maj7 for major, natural 9ths */
+    chord_t c, v;
+    char b[32];
+    static const struct { const char *q, *want; } CUST[] = {
+        {"", "Cmaj7"}, {"m", "Cm7"}, {"dim", "Cm7b5"}, {"sus4", "C7sus4"}, {"aug", "Cmaj7#5"}, {"7", "C9"}, {"m7", "Cm9"},
+        {"maj7", "Cmaj9"}, {"add9", "Cmaj9"}, {"madd9", "Cm9"}, {"7b9", "C7b9"}, {"m9", "Cm"}, {"6", "C6/9"},
+    };
+    for (unsigned i = 0; i < sizeof CUST / sizeof CUST[0]; i++) {
+        chord_from_quality(0, quality_index(CUST[i].q), &c);
+        vary_chord(&c, 0, -1, &v);
+        chord_name(&v, 0, b, sizeof b);
+        CHECK(!strcmp(b, CUST[i].want), "custom vary C%s: got %s want %s", CUST[i].q, b, CUST[i].want);
+    }
+    /* borrowed chords: natural minor first in minor-3rd scales (Bb, not A#dim, in C harmonic minor; Ab, not
+     * G#dim, in melodic minor), a non-diminished one over a dim (Phrygian's D is Dm) */
+    expect_keys(0, SCALE_HARM_MINOR, EXT_TRIAD, "Cm Db Ddim Ebaug Em Fm F#dim G Ab Am Bb Bdim");
+    expect_keys(0, SCALE_MEL_MINOR, EXT_TRIAD, "Cm Db Dm Ebaug Em F F#dim G Ab Adim Bb Bdim");
+    expect_keys(0, SCALE_DORIAN, EXT_TRIAD, "Cm Db Dm Eb Em F F#dim Gm Ab Adim Bb Bdim");
+    expect_keys(0, SCALE_PHRYGIAN, EXT_TRIAD, "Cm Db Dm Eb Em Fm F#dim Gdim Ab Am Bbm Bdim");
+    expect_keys(2, SCALE_HARM_MINOR, EXT_TRIAD, "Dm Eb Edim Faug F#m Gm G#dim A Bb Bm C C#dim");
+    /* Now Playing notes, spelled from the chord */
+    chord_from_quality(0, quality_index("dim"), &c); expect_notes(&c, 0, "C Eb Gb");
+    chord_from_quality(2, quality_index("7"), &c); expect_notes(&c, 1, "D F# A C");
+    chord_from_quality(4, quality_index("7#9"), &c); expect_notes(&c, 0, "E G# B D G");
+    chord_from_quality(6, quality_index("m7b5"), &c); c.spell = root_spelling(0, SCALE_MAJOR, 6); expect_notes(&c, 1, "F# A C E");
+    set_chord(0, jazz, 7, &c); expect_notes(&c, 0, "Db F Ab B");
+    CHECK(root_spelling(0, SCALE_MAJOR, 3) == SPELL_FLAT && root_spelling(0, SCALE_MAJOR, 6) == SPELL_SHARP &&
+          root_spelling(7, SCALE_MAJOR, 1) == SPELL_SHARP && root_spelling(4, SCALE_MINOR, 3) == SPELL_SHARP, "root_spelling");
+}
+
 static void test_theory(void) {
     expect_row(0, SCALE_MAJOR, EXT_TRIAD, "C Dm Em F G Am Bdim");
     expect_row(0, SCALE_MAJOR, EXT_7TH, "Cmaj7 Dm7 Em7 Fmaj7 G7 Am7 Bm7b5");
@@ -64,24 +144,40 @@ static void test_theory(void) {
     expect_keys(0, SCALE_MAJOR, EXT_TRIAD, "C Db Dm Eb Em F F#dim G Ab Am Bb Bdim");
     expect_keys(0, SCALE_MAJOR, EXT_7TH, "Cmaj7 Dbmaj7 Dm7 Ebmaj7 Em7 Fmaj7 F#dim7 G7 Abmaj7 Am7 Bb7 Bm7b5");
     expect_keys(9, SCALE_MINOR, EXT_TRIAD, "Am Bb Bdim C C#m Dm D#dim Em F F#m G G#dim");
-    /* black-key colour: triad -> 7th from the scale, 7th -> 9th, 9th -> triad */
+    /* black-key colour: triad -> 7th from the scale, 7th -> 9th, 9th -> triad (an altered 9th stays) */
     expect_vary(0, SCALE_MAJOR, EXT_TRIAD, "Cmaj7 Dm7 Em7 Fmaj7 G7 Am7 Bm7b5");
     expect_vary(0, SCALE_MAJOR, EXT_7TH, "Cmaj9 Dm9 Em7b9 Fmaj9 G9 Am9 Bm7b5b9");
-    expect_vary(0, SCALE_MAJOR, EXT_9TH, "C Dm Em F G Am Bdim");
-    /* sus4 takes its b7 even off the scale; F and B's diatonic "sus4" (an augmented/diminished 4th) has no name */
-    expect_vary(0, SCALE_MAJOR, EXT_SUS4, "C7sus4 D7sus4 E7sus4 F? G7sus4 A7sus4 B?");
+    expect_vary(0, SCALE_MAJOR, EXT_9TH, "C Dm Em7b9 F G Am Bm7b5b9");
+    /* sus chords are built on each degree's root, and take their b7 even off the scale */
+    expect_vary(0, SCALE_MAJOR, EXT_SUS4, "C7sus4 D7sus4 E7sus4 F7sus4 G7sus4 A7sus4 B7sus4");
+    expect_row(0, SCALE_MAJOR, EXT_SUS2, "Csus2 Dsus2 Esus2 Fsus2 Gsus2 Asus2 Bsus2");
+    expect_row(0, SCALE_PHRYGIAN, EXT_SUS2, "Csus2 Dbsus2 Ebsus2 Fsus2 Gsus2 Absus2 Bbsus2");
+    expect_row(0, SCALE_LYDIAN, EXT_SUS4, "Csus4 Dsus4 Esus4 F#sus4 Gsus4 Asus4 Bsus4");
+    /* spelled by the degree's letter: D harmonic minor's 7th is C#, not Db */
+    expect_row(2, SCALE_HARM_MINOR, EXT_7TH, "DmMaj7 Em7b5 Fmaj7#5 Gm7 A7 Bbmaj7 C#dim7");
+    expect_row(0, SCALE_LOCRIAN, EXT_TRIAD, "Cdim Db Ebm Fm Gb Ab Bbm");
 
-    /* every scale, degree, key and extension must produce a chord the quality table names */
+    /* every scale, degree, key and extension must produce a chord the quality table names, and so must its
+     * black-key variation and every keyboard key in SCALE NOTES */
     for (int k = 0; k < 12; k++)
         for (int s = 0; s < NUM_SCALES; s++)
-            for (int e = 0; e < NUM_EXTS; e++)
+            for (int e = 0; e < NUM_EXTS; e++) {
                 for (int d = 0; d < 7; d++) {
-                    chord_t c;
+                    chord_t c, v;
                     diatonic_chord(k, s, d, e, &c);
-                    if (e != EXT_SUS2 && e != EXT_SUS4)
-                        CHECK(strcmp(c.quality, "?"), "unnamed chord: key %d %s degree %d ext %d", k, SCALE_NAMES[s], d, e);
+                    CHECK(strcmp(c.quality, "?") && quality_of(&c) >= 0, "unnamed chord: key %d %s degree %d ext %d", k, SCALE_NAMES[s], d, e);
                     CHECK(c.n >= 3 && c.iv[0] == 0, "bad chord shape");
+                    if (e == EXT_SUS2 || e == EXT_SUS4)
+                        CHECK(c.n == 3 && c.iv[1] == (e == EXT_SUS2 ? 2 : 5) && c.iv[2] == 7, "sus on the root: key %d %s degree %d", k, SCALE_NAMES[s], d);
+                    vary_chord(&c, k, s, &v);
+                    CHECK(quality_of(&v) >= 0 && v.n >= c.n - 2, "unnamed variation: key %d %s degree %d ext %d", k, SCALE_NAMES[s], d, e);
                 }
+                for (int pc = 0; pc < 12; pc++) {
+                    chord_t c;
+                    key_chord(k, s, pc, e, &c, NULL);
+                    CHECK(quality_of(&c) >= 0, "unnamed key chord: key %d %s pc %d ext %d", k, SCALE_NAMES[s], pc, e);
+                }
+            }
 
     /* every set: 1..8 chords, every token parses */
     for (int s = 0; s < NUM_CHORD_SETS; s++) {
@@ -100,10 +196,12 @@ static void test_theory(void) {
     char b[32];
     set_chord(9, 10, 0, &c); chord_name(&c, 0, b, sizeof b); CHECK(!strcmp(b, "Am"), "Minor Pop in A slot 1: %s", b);
     set_chord(9, 10, 1, &c); chord_name(&c, 0, b, sizeof b); CHECK(!strcmp(b, "F"), "Minor Pop in A slot 2: %s", b);
-    set_chord(0, 5, 7, &c); chord_name(&c, 1, b, sizeof b); CHECK(!strcmp(b, "Db7"), "ii-V-I tritone sub: %s", b);
+    /* spelled from the numeral, whatever flats the caller passes: the tritone sub is Db7 in C, not C#7 */
+    set_chord(0, 5, 7, &c); chord_name(&c, 0, b, sizeof b); CHECK(!strcmp(b, "Db7"), "ii-V-I tritone sub: %s", b);
     CHECK(!parse_chord(0, "x", 1, &c) && !parse_chord(0, "I:nope", 6, &c) && !parse_chord(0, "ivv", 3, &c), "bad tokens parse");
     CHECK(parse_chord(0, "#iv:m7b5", 8, &c) && c.root == 6, "#iv root");
     CHECK(parse_chord(0, "bvii", 4, &c) && c.root == 10 && !strcmp(c.quality, "m"), "bvii minor");
+    test_spelling_theory();
 
     /* voicings */
     voice_opts_t o = {VOICE_CLOSE, 0, 0, 0, 0};
@@ -365,7 +463,8 @@ static void test_engine(void) {
     e->get_param(s4, "edit_root_name", buf, sizeof buf); CHECK(!strcmp(buf, "E"), "edit root (%s)", buf);
     e->get_param(s4, "edit_qual_name", buf, sizeof buf); CHECK(!strcmp(buf, "m7"), "edit quality (%s)", buf);
     e->set_param(s4, "edit_root", "3"); e->set_param(s4, "edit_qual", "0");
-    e->get_param(s4, "slot_3", buf, sizeof buf); CHECK(!strcmp(buf, "3  D#   < EDIT"), "edited to D# major, spelt as the key does (%s)", buf);
+    e->get_param(s4, "slot_3", buf, sizeof buf); CHECK(!strcmp(buf, "3  Eb   < EDIT"), "edited to Eb major, spelt as a bIII (%s)", buf);
+    e->get_param(s4, "edit_root_name", buf, sizeof buf); CHECK(!strcmp(buf, "Eb"), "edit root Eb (%s)", buf);
     e->get_param(s4, "edit_qual_name", buf, sizeof buf); CHECK(!strcmp(buf, "maj"), "a major triad reads maj (%s)", buf);
     e->set_param(s4, "edit_qual", "99");
     e->get_param(s4, "edit_qual", buf, sizeof buf); CHECK(atoi(buf) == quality_count() - 1, "quality clamps (%s)", buf);
@@ -1379,6 +1478,83 @@ static void test_screen(void) {
     e->destroy(s); e->destroy(s2); e->destroy(s3);
 }
 
+/* Batch E in the engine: sets spelled and coloured in their mode, CUSTOM roots and notes spelled from the chord,
+ * COPY of sus chords, slot 8 an octave above slot 1 with voice leading on */
+static void chord_text(const mpc_engine_t *e, void *s, char *buf) { e->get_param(s, "chord", buf, 256); }
+
+static void test_theory_engine(void) {
+    const mpc_engine_t *e = mpc_engine();
+    char buf[256];
+    seq_out_set_sink(sink);
+    void *s = e->create(NULL);
+    run(e, s, 200);   /* past the quiet time after create */
+    e->set_param(s, "source", "1");
+    char v[16];
+    snprintf(v, sizeof v, "%d", set_index("Minor Pop")); e->set_param(s, "set", v);
+    static const char *const MP[NUM_SLOTS] = {"1  Cm", "2  Ab", "3  Eb", "4  Bb", "5  Fm", "6  Gm", "7  Cm7", "8  Bbadd9"};
+    for (int i = 0; i < NUM_SLOTS; i++) {
+        char k[24];
+        snprintf(k, sizeof k, "slot_%d", i + 1);
+        e->get_param(s, k, buf, sizeof buf);
+        CHECK(!strcmp(buf, MP[i]), "Minor Pop in C tile %d: %s (want %s)", i + 1, buf, MP[i]);
+    }
+    /* white keys: C#4 is Cm with colour in C minor: Cm7, not CmMaj7 */
+    e->set_param(s, "input", "1"); e->set_param(s, "key_map", "0");
+    ev_n = 0;
+    send(e, s, 0x90, 61, 100); run(e, s, 1); chord_text(e, s, buf);
+    CHECK(!strncmp(buf, "Cm7  ", 5) && strstr(buf, "Eb") && strstr(buf, "Bb"), "Minor Pop C#: %s", buf);
+    send(e, s, 0x80, 61, 0); run(e, s, 1);
+    /* Trap Minor's D#: Abmaj7 coloured to Abmaj9, not Abmaj7#9 */
+    snprintf(v, sizeof v, "%d", set_index("Trap Minor")); e->set_param(s, "set", v);
+    send(e, s, 0x90, 63, 100); run(e, s, 1); chord_text(e, s, buf);
+    CHECK(!strncmp(buf, "Abmaj9  ", 8), "Trap Minor D#: %s", buf);
+    send(e, s, 0x80, 63, 0); run(e, s, 1);
+    /* Jazz ii-V-I's tritone sub, on the tile and in Now Playing, with the engine's own spelling */
+    snprintf(v, sizeof v, "%d", set_index("Jazz ii-V-I")); e->set_param(s, "set", v);
+    e->get_param(s, "slot_8", buf, sizeof buf); CHECK(!strcmp(buf, "8  Db7"), "Jazz slot 8: %s", buf);
+    e->set_param(s, "slot_8", "1"); run(e, s, 1); chord_text(e, s, buf);
+    CHECK(!strncmp(buf, "Db7  Db", 7) && !strstr(buf, "C#") && !strstr(buf, "G#"), "Jazz slot 8 playing: %s", buf);
+    run(e, s, 100);
+    /* CUSTOM: a Cdim reads C Eb Gb */
+    e->set_param(s, "source", "2"); e->set_param(s, "edit", "0");
+    e->set_param(s, "edit_root", "0");
+    snprintf(v, sizeof v, "%d", quality_index("dim")); e->set_param(s, "edit_qual", v);
+    e->set_param(s, "voice_lead", "0");
+    e->set_param(s, "slot_1", "1"); run(e, s, 1); chord_text(e, s, buf);
+    CHECK(!strcmp(buf, "Cdim  C3 Eb3 Gb3"), "Cdim notes: %s", buf);
+    run(e, s, 100);
+    /* COPY of SCALE at SUS2: every slot a sus2 on its degree, none skipped (E and B were "?" and left stale) */
+    e->set_param(s, "input", "0"); e->set_param(s, "source", "0"); e->set_param(s, "extension", "3");
+    e->get_param(s, "slot_3", buf, sizeof buf); CHECK(!strcmp(buf, "3  Esus2"), "scale sus2 tile 3: %s", buf);
+    e->set_param(s, "source", "2"); e->set_param(s, "copy", "1");
+    for (int i = 0; i < NUM_SLOTS; i++) {
+        char k[24];
+        snprintf(k, sizeof k, "slot_%d", i + 1);
+        e->get_param(s, k, buf, sizeof buf);
+        CHECK(strstr(buf, "sus2") != NULL, "copied sus2 tile %d: %s", i + 1, buf);
+    }
+    e->destroy(s);
+
+    /* slot 8 with VOICE LEAD on: the same voicing as slot 1, an octave up */
+    s = e->create(NULL);
+    run(e, s, 200);
+    e->set_param(s, "voice_lead", "1"); e->set_param(s, "extension", "0");
+    int n1[8], c1 = 0, n8[8], c8 = 0;
+    send(e, s, 0x90, 36, 100); run(e, s, 1); send(e, s, 0x80, 36, 0); run(e, s, 1);
+    ev_n = 0;
+    send(e, s, 0x90, 36, 100); run(e, s, 1);
+    for (int i = 0; i < ev_n && c1 < 8; i++) if (ev[i][2]) n1[c1++] = ev[i][1];
+    send(e, s, 0x80, 36, 0); run(e, s, 1);
+    ev_n = 0;
+    send(e, s, 0x90, 43, 100); run(e, s, 1);
+    for (int i = 0; i < ev_n && c8 < 8; i++) if (ev[i][2]) n8[c8++] = ev[i][1];
+    send(e, s, 0x80, 43, 0); run(e, s, 1);
+    int same = c1 == 3 && c8 == 3;
+    for (int i = 0; i < c1 && same; i++) same = n8[i] == n1[i] + 12;
+    CHECK(same, "voice-led slot 8 = slot 1 + 12 (%d notes: %d %d %d / %d notes: %d %d %d)", c1, n1[0], n1[1], n1[2], c8, n8[0], n8[1], n8[2]);
+    e->destroy(s);
+}
+
 int main(void) {
 #ifdef HAVE_ALSA
     CHECK(sizeof(snd_seq_event_t) == 28, "snd_seq_event_t is %zu bytes", sizeof(snd_seq_event_t));
@@ -1395,6 +1571,7 @@ int main(void) {
     test_clock();
     test_late_echo();
     test_screen();
+    test_theory_engine();
     test_synth_load();
     printf("%s\n", fails ? "FAILED" : "PASSED");
     return fails ? 1 : 0;

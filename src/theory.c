@@ -38,28 +38,29 @@ static const quality_t QUALITIES[] = {
 
 /* Chords are written as roman numerals over the MAJOR scale of the key, so a minor set reads
  * "i bVI bIII bVII". A bare numeral is a major (upper case) or minor (lower case) triad; ":<quality>"
- * names anything else. Up to NUM_SLOTS chords per set. */
+ * names anything else. Up to NUM_SLOTS chords per set. The mode is the scale the set is in on its key: it spells
+ * the names (Ab, not G#, in C minor) and picks the black keys' colour. */
 const chord_set_t CHORD_SETS[] = {
-    {"Pop Axis", "I V vi IV ii iii I:sus4 V:sus4"},
-    {"Sensitive", "vi IV I V ii:m7 IV:maj7 I:add9 V:sus4"},
-    {"Fifties", "I vi IV V I:6 vi:m7 ii:m7 V:7"},
-    {"Canon", "I V vi iii IV I IV V"},
-    {"Royal Road", "IV:maj7 V:7 iii:m7 vi:m7 ii:m7 V:7sus4 I:maj7 III:7"},
-    {"Jazz ii-V-I", "ii:m9 V:13 I:maj9 vi:m9 iii:m7 VI:7b9 II:9 bII:7"},
-    {"Neo Soul", "IV:maj9 iii:m7 vi:m9 ii:m11 V:9sus4 I:maj9 bVII:9 III:7#9"},
-    {"Lo-Fi", "ii:m9 V:9sus4 I:maj7 vi:m7 IV:maj7 iii:m7 bVI:maj7 V:7b9"},
-    {"Gospel", "I:add9 IV:6/9 V:9sus4 vi:m11 iii:m7 VI:7 ii:m9 #iv:m7b5"},
-    {"R&B Slow Jam", "I:maj9 vi:m11 ii:m9 V:13 iii:m7 VI:7b9 IV:maj7 bVII:9"},
-    {"Minor Pop", "i bVI bIII bVII iv v i:m7 bVII:add9"},
-    {"Trap Minor", "i bVI:maj7 v i:madd9 iv:m7 bII:maj7 bVII V:7b9"},
-    {"Andalusian", "i bVII bVI V V:7b9 iv bII:maj7 i:m7"},
-    {"Cinematic", "i bVI bIII bVII iv bVI:maj7 i:sus2 V"},
-    {"Dorian Groove", "i:m7 IV:7 i:m9 IV:9 bVII:maj7 v:m7 bIII:maj7 ii:m7"},
-    {"House Stabs", "i:m7 iv:m9 bVII:7sus4 bIII:maj9 i:m9 v:m7 bVI:maj7 iv:m11"},
-    {"Mixolydian Rock", "I bVII IV I:sus4 bVII:add9 v IV:add9 bVI"},
-    {"Blues", "I:7 IV:7 V:7 I:9 IV:9 V:7#9 bVII:7 #iv:dim7"},
-    {"Lydian Dream", "I:maj7 II:add9 vii:m7 iii:m7 I:maj9 II:7 vi:m9 V:6/9"},
-    {"Phrygian Dark", "i bII bVII i:m7 bII:maj7 iv:m7 bvii bIII"},
+    {"Pop Axis", "I V vi IV ii iii I:sus4 V:sus4", SCALE_MAJOR},
+    {"Sensitive", "vi IV I V ii:m7 IV:maj7 I:add9 V:sus4", SCALE_MAJOR},
+    {"Fifties", "I vi IV V I:6 vi:m7 ii:m7 V:7", SCALE_MAJOR},
+    {"Canon", "I V vi iii IV I IV V", SCALE_MAJOR},
+    {"Royal Road", "IV:maj7 V:7 iii:m7 vi:m7 ii:m7 V:7sus4 I:maj7 III:7", SCALE_MAJOR},
+    {"Jazz ii-V-I", "ii:m9 V:13 I:maj9 vi:m9 iii:m7 VI:7b9 II:9 bII:7", SCALE_MAJOR},
+    {"Neo Soul", "IV:maj9 iii:m7 vi:m9 ii:m11 V:9sus4 I:maj9 bVII:9 III:7#9", SCALE_MAJOR},
+    {"Lo-Fi", "ii:m9 V:9sus4 I:maj7 vi:m7 IV:maj7 iii:m7 bVI:maj7 V:7b9", SCALE_MAJOR},
+    {"Gospel", "I:add9 IV:6/9 V:9sus4 vi:m11 iii:m7 VI:7 ii:m9 #iv:m7b5", SCALE_MAJOR},
+    {"R&B Slow Jam", "I:maj9 vi:m11 ii:m9 V:13 iii:m7 VI:7b9 IV:maj7 bVII:9", SCALE_MAJOR},
+    {"Minor Pop", "i bVI bIII bVII iv v i:m7 bVII:add9", SCALE_MINOR},
+    {"Trap Minor", "i bVI:maj7 v i:madd9 iv:m7 bII:maj7 bVII V:7b9", SCALE_MINOR},
+    {"Andalusian", "i bVII bVI V V:7b9 iv bII:maj7 i:m7", SCALE_MINOR},
+    {"Cinematic", "i bVI bIII bVII iv bVI:maj7 i:sus2 V", SCALE_MINOR},
+    {"Dorian Groove", "i:m7 IV:7 i:m9 IV:9 bVII:maj7 v:m7 bIII:maj7 ii:m7", SCALE_DORIAN},
+    {"House Stabs", "i:m7 iv:m9 bVII:7sus4 bIII:maj9 i:m9 v:m7 bVI:maj7 iv:m11", SCALE_MINOR},
+    {"Mixolydian Rock", "I bVII IV I:sus4 bVII:add9 v IV:add9 bVI", SCALE_MIXOLYDIAN},
+    {"Blues", "I:7 IV:7 V:7 I:9 IV:9 V:7#9 bVII:7 #iv:dim7", SCALE_MIXOLYDIAN},
+    {"Lydian Dream", "I:maj7 II:add9 vii:m7 iii:m7 I:maj9 II:7 vi:m9 V:6/9", SCALE_LYDIAN},
+    {"Phrygian Dark", "i bII bVII i:m7 bII:maj7 iv:m7 bvii bIII", SCALE_PHRYGIAN},
 };
 const int NUM_CHORD_SETS = (int)(sizeof CHORD_SETS / sizeof CHORD_SETS[0]);
 
@@ -102,19 +103,67 @@ int chord_from_quality(int root, int qi, chord_t *out) {
     return 1;
 }
 
+/* ---- spelling: a note's letter is counted from the key's (or the chord root's) letter, its accidental is what
+ * is left; only names pc_name has are used (an E# reads F) ---- */
+static const int LETTER_PC[7] = {0, 2, 4, 5, 7, 9, 11};   /* C D E F G A B */
+
+static int letter_of(int pc, int flats) { return (pc_name(pc, flats)[0] - 'A' + 5) % 7; }
+
+/* pc read as letter: SPELL_SHARP for letter#, SPELL_FLAT for letter b, else dflt (a natural, or no such name) */
+static int spell_on(int letter, int pc, int dflt) {
+    int d = ((pc - LETTER_PC[letter % 7]) % 12 + 12) % 12;
+    return d == 1 ? SPELL_SHARP : d == 11 ? SPELL_FLAT : dflt;
+}
+
+/* the root pc, `step` letters above the key's letter in a key spelled kf */
+static int spell_step(int key, int kf, int step, int pc) {
+    return spell_on(letter_of(key, kf) + step, pc, kf ? SPELL_FLAT : SPELL_SHARP);
+}
+
+int root_spelling(int key, int scale, int pc) {
+    /* off the scale: b2 b3 3 4 #4 5 b6 6 b7 7, the way borrowed and chromatic chords are written */
+    static const int CHROMA_STEP[12] = {0, 1, 1, 2, 2, 3, 3, 4, 5, 5, 6, 6};
+    if (scale < 0 || scale >= NUM_SCALES) scale = SCALE_MAJOR;
+    pc = ((pc % 12) + 12) % 12;
+    int d = scale_degree(key, scale, pc);
+    return spell_step(key, key_uses_flats(key, scale), d >= 0 ? d : CHROMA_STEP[((pc - key) % 12 + 12) % 12], pc);
+}
+
+const char *chord_note_name(const chord_t *c, int flats, int pc) {
+    /* letters above the root for each interval: b9/9/#9 a 2nd, b5/#5 a 5th, #11 a 4th, 6 and 13 a 6th */
+    static const int IV_STEP[24] = {0, 1, 1, 2, 2, 3, 4, 4, 4, 5, 6, 6, 0, 1, 1, 1, 2, 3, 3, 4, 5, 5, 6, 6};
+    pc = ((pc % 12) + 12) % 12;
+    if (!c || c->n <= 0) return pc_name(pc, flats);
+    int rf = c->spell ? c->spell == SPELL_FLAT : flats, rel = ((pc - c->root) % 12 + 12) % 12;
+    for (int i = 0; i < c->n; i++) {
+        int iv = ((c->iv[i] % 24) + 24) % 24;
+        if (iv % 12 == rel)
+            return pc_name(pc, spell_on(letter_of(c->root, rf) + IV_STEP[iv], pc, rf ? SPELL_FLAT : SPELL_SHARP) == SPELL_FLAT);
+    }
+    return pc_name(pc, rf);
+}
+
 void diatonic_chord(int key, int scale, int degree, int ext, chord_t *out) {
-    static const int STACK[NUM_EXTS][5] = {{0, 2, 4}, {0, 2, 4, 6}, {0, 2, 4, 6, 8}, {0, 1, 4}, {0, 3, 4}};
-    static const int STACK_N[NUM_EXTS] = {3, 4, 5, 3, 3};
-    const int *s = SCALES[scale < 0 || scale >= NUM_SCALES ? 0 : scale];
+    static const int STACK[3][5] = {{0, 2, 4}, {0, 2, 4, 6}, {0, 2, 4, 6, 8}};
+    static const int STACK_N[3] = {3, 4, 5};
+    if (scale < 0 || scale >= NUM_SCALES) scale = SCALE_MAJOR;
+    const int *s = SCALES[scale];
     if (ext < 0 || ext >= NUM_EXTS) ext = EXT_TRIAD;
     degree = ((degree % 7) + 7) % 7;
     int base = s[degree];
     memset(out, 0, sizeof *out);
     out->root = (key + base) % 12;
-    out->n = STACK_N[ext];
-    for (int i = 0; i < out->n; i++) {
-        int d = degree + STACK[ext][i];
-        out->iv[i] = s[d % 7] + 12 * (d / 7) - base;
+    out->spell = spell_step(key, key_uses_flats(key, scale), degree, out->root);
+    if (ext == EXT_SUS2 || ext == EXT_SUS4) {   /* on the root: the scale's own 2nd/4th/5th may not make a sus */
+        out->n = 3;
+        out->iv[1] = ext == EXT_SUS2 ? 2 : 5;
+        out->iv[2] = 7;
+    } else {
+        out->n = STACK_N[ext];
+        for (int i = 0; i < out->n; i++) {
+            int d = degree + STACK[ext][i];
+            out->iv[i] = s[d % 7] + 12 * (d / 7) - base;
+        }
     }
     out->quality = "?";
     for (int q = 0; q < NUM_QUALITIES; q++)
@@ -138,64 +187,98 @@ static const quality_t *match_quality(int n, const int *iv) {
     return NULL;
 }
 
+static int is_dim(const chord_t *c) { return c->n >= 3 && c->iv[1] == 3 && c->iv[2] == 6; }
+
 int key_chord(int key, int scale, int pc, int ext, chord_t *out, int *flats) {
-    int d = scale_degree(key, scale, pc), fl;
+    int fl;
     if (!flats) flats = &fl;
+    if (scale < 0 || scale >= NUM_SCALES) scale = SCALE_MAJOR;
+    pc = ((pc % 12) + 12) % 12;
+    int d = scale_degree(key, scale, pc);
     if (d >= 0) {
         diatonic_chord(key, scale, d, ext, out);
-        *flats = key_uses_flats(key, scale);
+        *flats = out->spell == SPELL_FLAT;
         return 1;
     }
-    /* a scale with a minor third borrows from the parallel major, the others from the parallel minor */
-    int par = scale_degree(0, scale, 3) >= 0 ? SCALE_MAJOR : SCALE_MINOR;
-    if ((d = scale_degree(key, par, pc)) >= 0) {
-        diatonic_chord(key, par, d, ext, out);
-        *flats = key_uses_flats(key, par);
-        return 0;
+    /* borrowed: a scale with a minor third from natural minor first (bVI, bVII in harmonic minor or dorian),
+     * then the parallel major; a major-third scale the other way round. A diminished chord only if that is all
+     * there is (Phrygian's D is Dm, not natural minor's Ddim). */
+    int minor3 = scale_degree(0, scale, 3) >= 0, have = 0;
+    const int par[2] = {minor3 ? SCALE_MINOR : SCALE_MAJOR, minor3 ? SCALE_MAJOR : SCALE_MINOR};
+    for (int k = 0; k < 2; k++) {
+        chord_t cand;
+        if (par[k] == scale || (d = scale_degree(key, par[k], pc)) < 0) continue;
+        diatonic_chord(key, par[k], d, ext, &cand);
+        if (!have || (is_dim(out) && !is_dim(&cand))) *out = cand;
+        have = 1;
+        if (!is_dim(out)) break;
     }
-    int neapolitan = ((pc - key) % 12 + 12) % 12 == 1;
-    *flats = neapolitan;
-    static const char *const NEAP[NUM_EXTS] = {"", "maj7", "maj9", "sus2", "sus4"};
-    static const char *const DIM[NUM_EXTS] = {"dim", "dim7", "dim7b9", "dim", "dim"};
-    chord_from_quality(pc, quality_index(neapolitan ? NEAP[ext < 0 || ext >= NUM_EXTS ? 0 : ext]
-                                                    : DIM[ext < 0 || ext >= NUM_EXTS ? 0 : ext]), out);
+    if (!have) {
+        int neapolitan = ((pc - key) % 12 + 12) % 12 == 1;
+        static const char *const NEAP[NUM_EXTS] = {"", "maj7", "maj9", "sus2", "sus4"};
+        static const char *const DIM[NUM_EXTS] = {"dim", "dim7", "dim7b9", "sus2", "sus4"};
+        chord_from_quality(pc, quality_index(neapolitan ? NEAP[ext < 0 || ext >= NUM_EXTS ? 0 : ext]
+                                                        : DIM[ext < 0 || ext >= NUM_EXTS ? 0 : ext]), out);
+        out->spell = root_spelling(key, scale, pc);
+    }
+    *flats = out->spell == SPELL_FLAT;
     return 0;
+}
+
+/* c with tone t added in order; NULL if it is there already or the result has no name */
+static const quality_t *with_tone(const chord_t *c, int t) {
+    int iv[MAX_TONES], n = 0, put = 0;
+    if (c->n >= MAX_TONES) return NULL;
+    for (int i = 0; i < c->n; i++) {
+        if (c->iv[i] == t) return NULL;
+        if (!put && t < c->iv[i]) { iv[n++] = t; put = 1; }
+        iv[n++] = c->iv[i];
+    }
+    if (!put) iv[n++] = t;
+    return match_quality(n, iv);
 }
 
 void vary_chord(const chord_t *c, int key, int scale, chord_t *out) {
     *out = *c;
-    if (c->n <= 0) return;
+    if (c->n < 3 || c->iv[0] != 0) return;
     const quality_t *q = NULL;
-    int iv[MAX_TONES];
-    if (c->n < 5) {
-        /* add the next tone: a 7th to a triad, a 9th to a 7th chord; in-scale candidates first */
-        static const int SEVENTH[] = {11, 10, 9}, NINTH[] = {14, 13, 15};
-        const int *cand = c->n == 3 ? SEVENTH : NINTH;
-        int sus = c->n == 3 && c->iv[1] == 5;   /* a sus4 takes its b7 even off the scale (7sus4, not maj7sus4) */
-        memcpy(iv, c->iv, c->n * sizeof(int));
-        if (sus) {
-            iv[3] = 10;
-            q = match_quality(4, iv);
-        }
-        for (int pass = 0; pass < 2 && !q; pass++)
-            for (int i = 0; i < 3 && !q; i++) {
-                if (pass == 0 && scale_degree(key, scale, (c->root + cand[i]) % 12) < 0) continue;
-                iv[c->n] = cand[i];
-                q = match_quality(c->n + 1, iv);
-            }
+    int has7 = 0, has9 = 0, altered = 0;
+    for (int i = 1; i < c->n; i++) {
+        has7 |= c->iv[i] == 10 || c->iv[i] == 11;
+        has9 |= c->iv[i] == 14;
+        altered |= c->iv[i] == 13 || c->iv[i] == 15 || c->iv[i] == 18;
     }
-    if (!q) q = match_quality(3, c->iv);   /* 9ths and up, or nothing fits: back to the triad */
+    if (c->n >= 5 || (c->n == 4 && has9 && has7)) {   /* 9ths and up: back to the triad, an altered one stays */
+        if (!altered) q = match_quality(3, c->iv);
+    } else {
+        /* the 7th to a triad or an add9, the 9th to a 7th or 6th chord */
+        int seventh = c->n == 3 || has9, sus = c->iv[1] == 5 || c->iv[1] == 2, maj = c->iv[1] == 4;
+        int dim = c->iv[1] == 3 && c->iv[2] == 6, maj7 = maj && c->n == 4 && c->iv[3] == 11;
+        static const int SCALE7[] = {11, 10, 9}, NINTH[] = {14, 13, 15};
+        int qual7[2] = {maj ? 11 : 10, maj ? 10 : dim ? 9 : 11};   /* b7 for minor, dim, sus; maj7 for major */
+        const int *cand = seventh ? SCALE7 : NINTH;
+        if (sus && seventh) q = with_tone(c, 10);   /* a sus takes its b7 even off the scale (7sus4, 9sus4) */
+        if (!q && maj7) q = with_tone(c, 14);       /* a maj7 its natural 9th (maj9, never maj7#9) */
+        /* a scale chord: its tone from the scale where one fits */
+        if (scale >= 0 && scale < NUM_SCALES && scale_degree(key, scale, c->root) >= 0)
+            for (int i = 0; i < 3 && !q; i++)
+                if (scale_degree(key, scale, c->root + cand[i]) >= 0) q = with_tone(c, cand[i]);
+        /* CUSTOM, a chord off the mode, or nothing in the scale fits: from the chord's quality */
+        for (int i = 0; i < (seventh ? 2 : 3) && !q; i++) q = with_tone(c, seventh ? qual7[i] : NINTH[i]);
+        if (!q) q = match_quality(3, c->iv);   /* nothing fits: the triad */
+    }
     if (!q) return;
     out->n = q->n;
     out->quality = q->name;
     memcpy(out->iv, q->iv, sizeof out->iv);
 }
 
-int parse_chord(int key, const char *tok, int len, chord_t *out) {
-    static const struct { const char *r; int semis; } ROMAN[] = {
-        {"vii", 11}, {"vi", 9}, {"v", 7}, {"iv", 5}, {"iii", 4}, {"ii", 2}, {"i", 0},
+/* a set token over key, its root spelled from the numeral (bVI is a 6th letter up) in a key spelled for mode */
+static int parse_in(int key, int mode, const char *tok, int len, chord_t *out) {
+    static const struct { const char *r; int semis, step; } ROMAN[] = {
+        {"vii", 11, 6}, {"vi", 9, 5}, {"v", 7, 4}, {"iv", 5, 3}, {"iii", 4, 2}, {"ii", 2, 1}, {"i", 0, 0},
     };
-    int i = 0, acc = 0;
+    int i = 0, acc = 0, step = 0;
     memset(out, 0, sizeof *out);
     if (i < len && (tok[i] == 'b' || tok[i] == '#')) acc = tok[i++] == 'b' ? -1 : 1;
     if (i >= len) return 0;
@@ -207,7 +290,7 @@ int parse_chord(int key, const char *tok, int len, chord_t *out) {
         for (int k = 0; k < rl && ok; k++) ok = (tok[i + k] | 0x20) == ROMAN[r].r[k];
         /* "iv" must not match the "i" of "ii"/"iii"; longest first plus this boundary check */
         if (ok && i + rl < len && tok[i + rl] != ':') ok = 0;
-        if (ok) { semis = ROMAN[r].semis; i += rl; }
+        if (ok) { semis = ROMAN[r].semis; step = ROMAN[r].step; i += rl; }
     }
     if (semis < 0) return 0;
     const quality_t *q;
@@ -216,8 +299,11 @@ int parse_chord(int key, const char *tok, int len, chord_t *out) {
     if (!q) return 0;
     out->root = ((key + semis + acc) % 12 + 12) % 12;
     set_quality(out, q);
+    out->spell = spell_step(key, key_uses_flats(key, mode), step, out->root);
     return 1;
 }
+
+int parse_chord(int key, const char *tok, int len, chord_t *out) { return parse_in(key, SCALE_MAJOR, tok, len, out); }
 
 int set_chord(int key, int set, int slot, chord_t *out) {
     memset(out, 0, sizeof *out);
@@ -228,7 +314,7 @@ int set_chord(int key, int set, int slot, chord_t *out) {
         const char *e = p;
         while (*e && *e != ' ') e++;
         if (e == p) break;
-        if (k == slot) return parse_chord(key, p, (int)(e - p), out);
+        if (k == slot) return parse_in(key, CHORD_SETS[set].mode, p, (int)(e - p), out);
         p = e;
     }
     return 0;
@@ -249,7 +335,7 @@ int key_uses_flats(int key, int scale) {
 
 void chord_name(const chord_t *c, int flats, char *buf, int len) {
     if (!c || c->n <= 0) snprintf(buf, len, "-");
-    else snprintf(buf, len, "%s%s", pc_name(c->root, flats), c->quality ? c->quality : "");
+    else snprintf(buf, len, "%s%s", pc_name(c->root, c->spell ? c->spell == SPELL_FLAT : flats), c->quality ? c->quality : "");
 }
 
 static int cmp_int(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
@@ -335,9 +421,8 @@ static const int BTYPE_IV[NUM_BTYPES][3] = {{0, 4, 7}, {0, 3, 6}, {0, 3, 7}, {0,
 
 int button_chord(int key, int scale, int pc, int type, int ext, chord_t *out, char *qbuf, int qlen, int *flats) {
     chord_t tri, sev;
-    int fl = key_uses_flats(key, scale), diatonic = 1, iv[MAX_TONES], n = 0;
+    int fl, diatonic = 1, iv[MAX_TONES], n = 0;
     if (!flats) flats = &fl;
-    *flats = fl;
     pc = ((pc % 12) + 12) % 12;
     if (type < 0 || type >= NUM_BTYPES) type = BT_AUTO;
     memset(out, 0, sizeof *out);
@@ -345,9 +430,13 @@ int button_chord(int key, int scale, int pc, int type, int ext, chord_t *out, ch
     if (type == BT_AUTO) {
         diatonic = key_chord(key, scale, pc, EXT_TRIAD, &tri, flats);
         if (!(ext & 15)) { *out = tri; return diatonic; }
+        out->spell = tri.spell;
         for (int i = 0; i < 3 && i < tri.n; i++) iv[n++] = tri.iv[i];
-    } else
+    } else {
+        out->spell = root_spelling(key, scale, pc);
         for (int i = 0; i < 3; i++) iv[n++] = BTYPE_IV[type][i];
+    }
+    *flats = out->spell == SPELL_FLAT;
     int seventh = 0;
     if (ext & BX_9 && !(ext & (BX_6 | BX_M7 | BX_MAJ7))) {   /* a 9 alone brings its 7th: the key's, else b7 */
         if (type == BT_AUTO) {
