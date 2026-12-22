@@ -220,6 +220,50 @@ static int note_name(const inst_t *s, int note, char *buf, int len) {
 }
 
 #define ECHO_FRAMES ((long)ECHO_MS * SR / 1000)
+
+#ifdef CS_MIDILOG   /* diagnostic build only: every MIDI event in and out, routes and settings, to /tmp/chordsmith-midi.log */
+#include <pthread.h>
+#include <unistd.h>
+typedef struct { long t; unsigned inst; char k; unsigned char a, b, c; } lg_t;
+static lg_t lg_ring[8192];
+static atomic_uint lg_w;
+static unsigned lg_r;
+static pthread_mutex_t lg_mx = PTHREAD_MUTEX_INITIALIZER;
+static FILE *lg_f;
+static void lg(const void *inst, long t, char k, int a, int b, int c) {
+    unsigned w = atomic_fetch_add(&lg_w, 1);
+    lg_t *e = &lg_ring[w & 8191];
+    e->t = t; e->inst = (unsigned)((uintptr_t)inst >> 4) & 0xffff; e->k = k; e->a = (unsigned char)a; e->b = (unsigned char)b; e->c = (unsigned char)c;
+}
+static void *lg_thread(void *u) {
+    (void)u;
+    for (;;) {
+        usleep(100000);
+        unsigned w = atomic_load(&lg_w);
+        pthread_mutex_lock(&lg_mx);
+        if (w - lg_r > 8192) { fprintf(lg_f, "!! lost %u\n", w - lg_r - 8192); lg_r = w - 8192; }
+        for (; lg_r != w; lg_r++) { lg_t *e = &lg_ring[lg_r & 8191];
+            fprintf(lg_f, "%9.3f %04x %c %3d %3d %3d\n", e->t / 44100.0, e->inst, e->k, e->a, e->b, e->c); }
+        fflush(lg_f);
+        pthread_mutex_unlock(&lg_mx);
+    }
+    return NULL;
+}
+static void lg_start(void) {
+    lg_f = fopen("/tmp/chordsmith-midi.log", "a");
+    if (!lg_f) return;
+    fprintf(lg_f, "=== start (t inst kind: I in status/note/vel, O out ch/note/vel, E echo swallowed, R route note/route)\n");
+    pthread_t th; pthread_create(&th, NULL, lg_thread, NULL); pthread_detach(th);
+}
+static pthread_once_t lg_once = PTHREAD_ONCE_INIT;
+static void lg_param(const void *inst, const char *key, const char *val) {
+    if (!lg_f || !strcmp(key, "state")) return;
+    pthread_mutex_lock(&lg_mx); fprintf(lg_f, "          %04x P %s=%s\n", (unsigned)((uintptr_t)inst >> 4) & 0xffff, key, val); pthread_mutex_unlock(&lg_mx);
+}
+#define LG(...) lg(__VA_ARGS__)
+#else
+#define LG(...) ((void)0)
+#endif
 #define BURST_FRAMES ((long)100 * SR / 1000)   /* the loop breaker's window: 100 ms */
 #define BURST_MAX 16                           /* note-ons in it, BURST_RUN windows in a row: no one plays that */
 #define BURST_RUN 3
@@ -283,6 +327,7 @@ static void send(inst_t *s, int ch, int n, int vel) {
         s->outq_n = w;
     }
     int r = seq_out_note(ch, n, vel);
+    LG(s, s->now, 'O', ch + 1, n, vel);
     sent_note(s, ch, n, vel);
     if (r >= 0) return;
     if (!vel && retryable(r)) queue_out(s, 0, ch, n);
@@ -883,6 +928,9 @@ static void *create(const char *dir) {
     (void)dir;
     inst_t *s = calloc(1, sizeof *s);
     if (!s) return NULL;
+#ifdef CS_MIDILOG
+    pthread_once(&lg_once, lg_start);
+#endif
     for (int i = 0; i < NUM_P; i++) s->p[i] = PDEF[i].def;
     s->port_ok = seq_out_acquire();
     s->quiet_until = (long)QUIET_MS * SR / 1000;
@@ -1069,6 +1117,7 @@ static void midi(void *inst, const uint8_t *msg, int len) {
     if (len < 3) return;
     int st = msg[0] & 0xf0, note = msg[1] & 127, vel = msg[2] & 127;
     int ich = msg[0] & 15;
+    LG(s, s->now, 'I', msg[0], note, vel);
     if (st == 0xb0 && (note == 123 || note == 120)) {   /* all notes / sound off, unless it is our own ALL OFF back */
         if (!ctl_echoed(s, ich, note == 120 ? CK_SOUND_OFF : CK_NOTES_OFF, 0)) panic(s, 0);
         return;
@@ -1097,6 +1146,16 @@ static void midi(void *inst, const uint8_t *msg, int len) {
         /* if it comes back on the channel the keys use, MPC merges it with a key held on the same note and
          * that key's note-off never arrives: the chord would hang. Say so on screen. */
         if (on && (msg[0] & 15) == s->in_ch && s->held[note].active && !s->held[note].release_at) s->echo_clash = s->in_ch + 1;
+        LG(s, s->now, 'E', msg[0], note, vel);
+        return;
+    }
+    /* anything else on our output channel (or the bass's) is still our own, changed on the way back: a track that
+     * forces notes to a scale sent C# back as C (Key 37 log, 2026-12-22). Keys never use that channel unless MIDI
+     * CH is set to theirs, so drop it; played as a key it starts the feedback pile-up. */
+    if (ich != s->in_ch && (s->in_ch >= 0 || (s->used_ch & (1u << ich))) &&   /* no key yet: only once we've sent there */
+        (ich == s->p[P_CHANNEL] - 1 || (s->p[P_BASS_CH] && ich == s->p[P_BASS_CH] - 1))) {
+        if (on) s->echo_seen = s->routed = 1;
+        LG(s, s->now, 'E', msg[0], note, vel);
         return;
     }
     if (!on) { route_off(s, note); return; }
@@ -1134,6 +1193,7 @@ static void midi(void *inst, const uint8_t *msg, int len) {
         else route_off(s, note);
     }
     s->route[note] = (unsigned char)r;
+    LG(s, s->now, 'R', note, r, 0);
     if (r == RT_THRU) { thru_note(s, note, vel); return; }
     if (r >= RT_BUTTON) { button(s, r - RT_BUTTON, 1); return; }
     s->in_ch = msg[0] & 15;
@@ -1243,6 +1303,9 @@ static void load_state(inst_t *s, const char *st) {
 
 static void set_param(void *inst, const char *key, const char *val) {
     inst_t *s = inst;
+#ifdef CS_MIDILOG
+    lg_param(inst, key, val);
+#endif
     int i = find_param(key), sl;
     if (i >= 0) {
         int was = s->p[i];

@@ -1875,6 +1875,24 @@ static void test_setup_traps(void) {
     send(e, s, 0x80, 60, 0); run(e, s, 1);
     e->destroy(s);
 
+    /* echoes changed on the way back (a track forcing notes to C major: B sus2's C# and F# come back as C and F, on
+     * ch 2): nothing plays, and the pads on ch 1 still do */
+    s = e->create(NULL);
+    run(e, s, 200);
+    e->set_param(s, "input", "0"); e->set_param(s, "extension", "3"); run(e, s, 1);
+    ev_n = 0;
+    send(e, s, 0x90, 42, 100); run(e, s, 1);   /* pad 7: Bsus2 */
+    { int n0 = ev_n;
+      for (int i = 0; i < n0; i++) { int n = ev[i][1], pc = n % 12; if (pc == 1 || pc == 6) n--; send(e, s, ev[i][2] ? 0x91 : 0x81, n, ev[i][2]); }
+      run(e, s, 5);
+      CHECK(n0 == 3 && ev_n == n0, "changed echoes on ch 2 play nothing (%d sent, %d after)", n0, ev_n); }
+    send(e, s, 0x80, 42, 0); run(e, s, 1);
+    CHECK(sounding() == 0, "the pad's release ends it (%d)", sounding());
+    ev_n = 0; send(e, s, 0x90, 36, 100); run(e, s, 1);
+    CHECK(sounding() >= 3, "pads on ch 1 still play (%d)", sounding());
+    send(e, s, 0x80, 36, 0); run(e, s, 1);
+    e->destroy(s);
+
     /* KEY MAP = WHITE 1-8: C4 (72) plays chord 8, other Cs chord 1 */
     s = e->create(NULL);
     run(e, s, 200);
