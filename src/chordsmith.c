@@ -100,8 +100,11 @@ typedef struct {
     int kick;                 /* ARP/HARP/PATTERN: play step kick_k at the next render (a press off the grid) */
     long kick_k;
     double min_beat;          /* ARP/HARP/PATTERN: grid steps before this beat are not played (the kick took it) */
+    long clk_frame;           /* ARP/HARP/PATTERN: the pos_frame of the song position kick_k and min_beat were read from */
     int root_kind, root;      /* button chords: 1 = key (root = the note), 2 = pad (root = slot), for re-chording */
     unsigned gen;             /* button chords: the inst_t btn_gen it was built with */
+    chord_t bchord;           /* button chords: the chord it plays and its octave shift (a latched one's re-press */
+    int bshift;               /* stops it only if it would play the same chord) */
 } held_t;
 
 typedef struct {
@@ -142,6 +145,8 @@ typedef struct {
     int seq_id;                  /* the id whose chord the clock steps, -1 = none */
     long seq_until;              /* frame the last stepped chord ended (a new one then takes over its phase) */
     long last_step_at;           /* frame the last step was played */
+    long last_k;                 /* the clock's step number of that step (a pattern's place: k mod 16) */
+    long tempo_at;               /* frame the host tempo last changed (its song position may step back for a while) */
     int seq_wrap;                /* the song position just jumped back (a loop): don't play the loop start twice */
     unsigned rng;
     int in_ch;                   /* channel the last key/pad came in on */
@@ -246,7 +251,10 @@ static void retry_out(inst_t *s) {
 }
 
 /* every note out goes through here, so the echo filter knows what may come back. A note-off the port refuses
- * is queued and sent at the next block (a lost off hangs the note on the instrument); a refused note-on is lost. */
+ * is queued and sent at the next block (a lost off hangs the note on the instrument); a refused note-on is lost.
+ * A refused note is still counted for the echo filter: with more than one reader on the port the kernel returns the
+ * first reader's error but still delivers to the others, so MPC may get it and echo it back (let through, that echo
+ * plays as a key and starts the feedback pile-up). A count with no echo expires after LATE_MS. */
 static void send(inst_t *s, int ch, int n, int vel) {
     s->used_ch |= 1u << ch;
     s->out_dirty = 1;
@@ -258,8 +266,9 @@ static void send(inst_t *s, int ch, int n, int vel) {
         s->outq_n = w;
     }
     int r = seq_out_note(ch, n, vel);
-    if (r >= 0) sent_note(s, ch, n, vel);
-    else if (!vel && retryable(r)) queue_out(s, 0, ch, n);
+    sent_note(s, ch, n, vel);
+    if (r >= 0) return;
+    if (!vel && retryable(r)) queue_out(s, 0, ch, n);
     else s->out_drops++;
 }
 
@@ -424,11 +433,22 @@ static int clock_host(const inst_t *s) {
 /* the song position at frame s->now (valid when clock_host()) */
 static double host_beat(const inst_t *s) { return s->pos_ppq + (double)(s->now - s->pos_frame) * s->pos_bpm / (60.0 * SR); }
 
+/* the song position at b has jumped away from the clock (a loop wrap, a locate), rather than stepped back a little
+ * after a tempo change: more than a beat either way, or back by more than JUMP_BEATS (far past MPC's jitter) when the
+ * tempo has not changed for two beats. A loop of a beat or less wraps back by less than a beat: that is the case the
+ * tempo rule tells apart (docs/MIDI_TIMING.md: a tempo change moves ppq back ~0.07 beat, more on fast changes). */
+#define JUMP_BEATS 0.05
+static int clock_jumped(const inst_t *s, double b) {
+    double d = b - s->seq_hw;
+    if (fabs(d) > 1.0) return 1;
+    return d < -JUMP_BEATS && (double)(s->now - s->tempo_at) > 2 * 60.0 * SR / s->pos_bpm;
+}
+
 /* the clock's beat now: what a chord pressed now lines up against */
 static double clock_now(const inst_t *s) {
     if (!clock_host(s)) return s->seq_hw;
     double b = host_beat(s);
-    return s->clk_host && b < s->seq_hw && s->seq_hw - b < 1.0 ? s->seq_hw : b;   /* a tempo change steps ppq back */
+    return s->clk_host && b < s->seq_hw && !clock_jumped(s, b) ? s->seq_hw : b;   /* a tempo change steps ppq back */
 }
 
 /* beats per step of a stepped perform mode at the RATE set now (HARP: four notes a step) */
@@ -476,6 +496,7 @@ static void seq_start(inst_t *s, int id, held_t *h) {
     int takeover = s->seq_until == s->now;   /* a stepped chord sounded up to this very press (legato) */
     s->seq_id = id;
     h->min_beat = -1e18;
+    h->clk_frame = s->pos_frame;
     if (!clock_host(s) && !takeover) { s->seq_hw = 0; return; }
     double L = step_beats(s, h->perform), b = clock_now(s), k0 = floor(b / L), next = (k0 + 1) * L;
     if (k0 * L < b - 1e-9 && next - b <= (SNAP_BEATS < L / 2 ? SNAP_BEATS : L / 2)) return;   /* just before a grid line: wait */
@@ -588,6 +609,9 @@ static void rechord_diff(inst_t *s, int id, int slot, const chord_t *c, int shif
     retune(s, h, &nt);
 }
 
+/* PATTERN: step k (the clock's step number) is a hit */
+static int pat_hit(const held_t *h, long k) { return PATTERNS[h->perform - PF_PAT1][((k % 16) + 16) % 16] == 'x'; }
+
 /* one step of the stepped chord; k: the clock's step number (song position / step length).
  * ARP: one note at a time, the last one sounding until the next, in order from the chord's first step.
  * HARP: the next note of the run joins (all sound until the chord ends).
@@ -601,7 +625,7 @@ static void seq_step(inst_t *s, held_t *h, long k) {
         return;
     }
     if (h->perform >= PF_PAT1) {
-        int hit = PATTERNS[h->perform - PF_PAT1][((k % 16) + 16) % 16] == 'x';
+        int hit = pat_hit(h, k);
         if (hit || h->sent)
             for (int j = 0; j < h->n; j++)
                 if (h->sent & (1u << j)) note_off(s, h->ch[j], h->note[j]);
@@ -624,32 +648,58 @@ static void seq_run(inst_t *s, double from, double to) {
     if (s->seq_id < 0) return;
     held_t *h = &s->held[s->seq_id];
     if (!h->active || !IS_SEQ(h->perform)) return;
-    if (h->kick) { h->kick = 0; seq_step(s, h, h->kick_k); s->last_step_at = s->now; }
+    if (h->kick) { h->kick = 0; seq_step(s, h, h->kick_k); s->last_step_at = s->now; s->last_k = h->kick_k; }
     double L = step_beats(s, h->perform), lo = from > h->min_beat ? from : h->min_beat;
     long k = (long)ceil(lo / L);
     while ((double)(k - 1) * L >= lo) k--;
     while ((double)k * L < lo) k++;
     double half = L * 30.0 * SR / (s->clk_host ? s->pos_bpm : free_bpm(s));   /* half a step, in frames */
     for (int guard = 0; (double)k * L < to && guard < 64 && h->active; k++, guard++) {
-        if (s->seq_wrap && s->now - s->last_step_at < half) continue;   /* the loop start, played before the wrap */
+        /* the loop start, played before the wrap by this chord (the last block's look-ahead reached past the loop
+         * end), but under the step number after the loop end. Not played twice; a pattern whose loop start is a hit
+         * where that step was not plays the hit now (a block late), so every pass starts on the pattern's own place. */
+        if (s->seq_wrap && h->step > 0 && s->now - s->last_step_at < half) {
+            if (h->perform < PF_PAT1 || !pat_hit(h, k) || pat_hit(h, s->last_k)) continue;
+        }
         seq_step(s, h, k);
         s->last_step_at = s->now;
+        s->last_k = k;
     }
 }
 
+/* the clock re-anchored on a new song position: a press's first step and the steps it covered were placed on the
+ * old one, so they no longer hold (a held or latched chord would wait for the old beat on every loop pass). A press
+ * read from this very song position (pos_frame) keeps them. */
+static void seq_reanchor(inst_t *s) {
+    if (s->seq_id < 0) return;
+    held_t *h = &s->held[s->seq_id];
+    if (h->clk_frame == s->pos_frame) return;
+    h->kick = 0;
+    h->min_beat = -1e18;
+}
+
 /* a render's span on the clock: plays the steps in it and moves the clock on. While playing, steps are placed from the
- * song position a block ahead: a small step back (a tempo change) plays nothing twice, a jump of more than a beat (a
- * loop, a locate) or the transport starting re-anchors on the new position (docs/MIDI_TIMING.md). */
+ * song position a block ahead: a small step back (a tempo change) plays nothing twice, a jump (a loop, a locate;
+ * clock_jumped()) or the transport starting re-anchors on the new position (docs/MIDI_TIMING.md). */
 static void seq_clock(inst_t *s, int frames) {
     int host = clock_host(s);
     double b0, bpm = host ? s->pos_bpm : free_bpm(s);
     if (host) {
         b0 = host_beat(s);
         /* a jump: from a little before the new position, so a step right on it still plays through MPC's jitter
-         * (to -0.0009 beat). Back (a loop) the last block's look-ahead may have played the loop start already:
-         * seq_run() then skips a step that comes less than half a step after the last one. */
-        if (!s->clk_host) s->seq_hw = b0;
-        else if (fabs(b0 - s->seq_hw) > 1.0) { s->seq_wrap = b0 < s->seq_hw; s->seq_hw = b0 - 0.002; }
+         * (to -0.0009 beat). Back (a loop) the last block's look-ahead may have played the loop start already, under
+         * the step number after the loop end: the span then starts back at that step's instant on the new position,
+         * and seq_run() skips the step there (a pattern plays it if it is a hit the old one was not). */
+        if (!s->clk_host) { s->seq_hw = b0; seq_reanchor(s); }
+        else if (clock_jumped(s, b0)) {
+            s->seq_wrap = b0 < s->seq_hw;
+            s->seq_hw = b0 - 0.002;
+            if (s->seq_wrap && s->seq_id >= 0) {
+                double ago = (double)(s->now - s->last_step_at) * bpm / (60.0 * SR);
+                if (ago < step_beats(s, s->held[s->seq_id].perform) / 2) s->seq_hw -= ago;
+            }
+            seq_reanchor(s);
+        }
     } else b0 = s->seq_hw;
     s->clk_host = host;
     double b1 = b0 + (double)frames * bpm / (60.0 * SR);
@@ -699,28 +749,47 @@ static void play_key(inst_t *s, int note, int vel) {
  * re-chords it RECHORD_MS later if the root is still down; turning CHORD TYPE or an ADD switch on screen
  * re-chords it in the next block. A re-chord sends only the notes that change and keeps the arp/pattern in
  * time (rechord_diff). A latched chord is never re-chorded. */
-static void button_play(inst_t *s, int id, int vel, int re) {
-    held_t *h = &s->held[id];
-    int pc, shift, slot = -1, fl;
-    if (h->root_kind == 2) {   /* a root pad: scale degree, the eighth an octave up */
+static void button_build(inst_t *s, int root_kind, int root, chord_t *c, int *shift, int *fl) {
+    int pc;
+    if (root_kind == 2) {   /* a root pad: scale degree, the eighth an octave up */
         chord_t d;
-        diatonic_chord(s->p[P_KEY], s->p[P_SCALE], h->root % 7, EXT_TRIAD, &d);
+        diatonic_chord(s->p[P_KEY], s->p[P_SCALE], root % 7, EXT_TRIAD, &d);
         pc = d.root;
-        shift = h->root == 7;   /* no tile lights: the tiles show CHORDS FROM, which may not be what a root pad plays */
+        *shift = root == 7;
     } else {
-        pc = h->root % 12;
-        shift = clampi(h->root / 12 - 5, -1, 1);
+        pc = root % 12;
+        *shift = clampi(root / 12 - 5, -1, 1);
     }
     int type = s->btn_last ? s->btn_last : s->p[P_CTYPE];
     int ext = s->btn_ext | (s->p[P_X6] ? BX_6 : 0) | (s->p[P_XM7] ? BX_M7 : 0) | (s->p[P_XMAJ7] ? BX_MAJ7 : 0) |
               (s->p[P_X9] ? BX_9 : 0);
-    chord_t c;
     if (type == BT_AUTO && !(ext & (BX_6 | BX_M7 | BX_MAJ7 | BX_9)))   /* AUTO, nothing added: the key's chord at EXTENSION */
-        key_chord(s->p[P_KEY], s->p[P_SCALE], pc, s->p[P_EXT], &c, &fl);
-    else button_chord(s->p[P_KEY], s->p[P_SCALE], pc, type, ext, &c, s->qbuf, sizeof s->qbuf, &fl);
-    if (re && h->active) rechord_diff(s, id, slot, &c, shift, fl);   /* only the notes that change */
-    else play_chord(s, id, slot, &c, shift, vel, 0, fl);
+        key_chord(s->p[P_KEY], s->p[P_SCALE], pc, s->p[P_EXT], c, fl);
+    else button_chord(s->p[P_KEY], s->p[P_SCALE], pc, type, ext, c, s->qbuf, sizeof s->qbuf, fl);
+}
+
+/* how a BUTTONS note plays: 2 = a root pad (root = its place, 0..7), 1 = a key (root = the note) */
+static void button_root(const inst_t *s, int note, int *kind, int *root) {
+    int d = note - s->p[P_PAD_BASE];
+    *kind = s->p[P_PAD_BTNS] && d >= NUM_SLOTS && d < 2 * NUM_SLOTS ? 2 : 1;
+    *root = *kind == 2 ? d - NUM_SLOTS : note;
+}
+
+/* the same chord: root, tones and octave (the name may differ, e.g. a quality spelled into qbuf) */
+static int same_chord(const chord_t *a, int ash, const chord_t *b, int bsh) {
+    return ash == bsh && a->n == b->n && a->root == b->root && !memcmp(a->iv, b->iv, sizeof a->iv[0] * (size_t)a->n);
+}
+
+static void button_play(inst_t *s, int id, int vel, int re) {
+    held_t *h = &s->held[id];
+    int shift, fl;   /* no tile lights: the tiles show CHORDS FROM, which may not be what a root pad plays */
+    chord_t c;
+    button_build(s, h->root_kind, h->root, &c, &shift, &fl);
+    if (re && h->active) rechord_diff(s, id, -1, &c, shift, fl);   /* only the notes that change */
+    else play_chord(s, id, -1, &c, shift, vel, 0, fl);
     h->gen = s->btn_gen;
+    h->bchord = c;
+    h->bshift = shift;
 }
 
 /* re-chord the roots still held whose chord was built with other buttons. A latched chord is frozen: it keeps
@@ -791,6 +860,7 @@ static void *create(const char *dir) {
     s->seq_id = -1;
     s->seq_until = -1;
     s->last_step_at = -SR;
+    s->tempo_at = -100L * SR;
     s->rng = 0x9e3779b9u;
     s->in_ch = -1;
     copy_chords(s);   /* CUSTOM starts as the C major 7ths, not eight C majors */
@@ -862,11 +932,23 @@ static void chord_on(inst_t *s, int note, int vel) {
     int d = note - s->p[P_PAD_BASE], in = s->p[P_INPUT];
     if (in == IN_BUTTONS) {
         held_t *h = &s->held[note];
-        h->root_kind = s->p[P_PAD_BTNS] && d >= NUM_SLOTS && d < 2 * NUM_SLOTS ? 2 : 1;
-        h->root = h->root_kind == 2 ? d - NUM_SLOTS : note;
+        button_root(s, note, &h->root_kind, &h->root);
         button_play(s, note, vel, 0);
     } else if (in == IN_KEYS || (in == IN_PADS_KEYS && !in_pads(s, note))) play_key(s, note, vel);
     else play(s, note, d % NUM_SLOTS, d / NUM_SLOTS, vel, 0);   /* pads 9-16: the same chords an octave up */
+}
+
+/* BUTTONS: the latched chord on note would come out otherwise if pressed now (other buttons held, CHORD TYPE or an
+ * ADD switch changed): the press plays that chord instead of stopping the latched one */
+static int latch_other(inst_t *s, int note) {
+    held_t *h = &s->held[note];
+    if (s->p[P_INPUT] != IN_BUTTONS) return 0;
+    if (!h->root_kind) return 1;   /* latched in another PLAY FROM */
+    int kind, root, shift, fl;
+    chord_t c;
+    button_root(s, note, &kind, &root);
+    button_build(s, kind, root, &c, &shift, &fl);
+    return !same_chord(&c, shift, &h->bchord, h->bshift);
 }
 
 /* ONE CHORD: the sounding chord's key was let go; the newest key still held whose chord a later one ended plays again
@@ -975,7 +1057,7 @@ static void midi(void *inst, const uint8_t *msg, int len) {
     s->in_ch = msg[0] & 15;
     s->press_at[note] = ++s->press_n;
     s->in_vel[note] = (unsigned char)vel;
-    if (s->held[note].active && s->held[note].latched) {   /* the key or pad holding the latched chord: it stops */
+    if (s->held[note].active && s->held[note].latched && !latch_other(s, note)) {   /* the key or pad holding the latched chord: it stops */
         release(s, note);
         int w = 1 - atomic_load(&s->text_idx);
         snprintf(s->text[w], sizeof s->text[0], "STOPPED");
@@ -1210,6 +1292,7 @@ static int get_param(void *inst, const char *key, char *buf, int len) {
 static void song_pos(void *inst, double ppq, double bpm, int playing, int frames) {
     inst_t *s = inst;
     (void)frames;
+    if (s->pos_bpm > 0 && fabs(bpm - s->pos_bpm) > 0.01) s->tempo_at = s->now;
     s->pos_ppq = ppq;
     s->pos_bpm = bpm;
     s->pos_play = playing;

@@ -333,7 +333,10 @@ const char *pc_name(int pc, int flats) {
 
 int key_uses_flats(int key, int scale) {
     if (scale < 0 || scale >= NUM_SCALES) scale = 0;
+    key = ((key % 12) + 12) % 12;
     int major = (key + PARENT_MAJOR[scale]) % 12;
+    if (major == 6 || major == 11)   /* F#/Gb, B/Cb: either way; as the KEY option reads (Eb minor, not D# minor) */
+        return key == 1 || key == 3 || key == 8 || key == 10;
     return major == 5 || major == 10 || major == 3 || major == 8 || major == 1;   /* F Bb Eb Ab Db */
 }
 

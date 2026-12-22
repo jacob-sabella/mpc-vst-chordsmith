@@ -92,10 +92,19 @@ static void test_spelling_theory(void) {
     int jazz = set_index("Jazz ii-V-I"), lofi = set_index("Lo-Fi");
     CHECK(CHORD_SETS[minor_pop].mode == SCALE_MINOR && CHORD_SETS[set_index("Dorian Groove")].mode == SCALE_DORIAN &&
           CHORD_SETS[phryg].mode == SCALE_PHRYGIAN && CHORD_SETS[jazz].mode == SCALE_MAJOR, "set modes");
-    /* sets spelled for their mode: C minor reads Ab Eb Bb, not G# D# A#; D# minor keeps its sharps */
+    /* sets spelled for their mode: C minor reads Ab Eb Bb, not G# D# A#. Where the mode's parent major is F#/Gb or
+     * B/Cb either way works, and the KEY option's own name decides: KEY Eb (minor: Gb major) reads Ebm, not D#m */
     expect_set(0, minor_pop, "Cm Ab Eb Bb Fm Gm Cm7 Bbadd9");
     expect_set(7, minor_pop, "Gm Eb Bb F Cm Dm Gm7 Fadd9");
-    expect_set(3, minor_pop, "D#m B F# C# G#m A#m D#m7 C#add9");
+    expect_set(3, minor_pop, "Ebm B Gb Db Abm Bbm Ebm7 Dbadd9");
+    expect_set(8, minor_pop, "Abm E B Gb Dbm Ebm Abm7 Gbadd9");
+    expect_set(6, minor_pop, "F#m D A E Bm C#m F#m7 Eadd9");
+    expect_set(3, phryg, "Ebm E Db Ebm7 Emaj7 Abm7 Dbm Gb");
+    expect_set(10, phryg, "Bbm B Ab Bbm7 Bmaj7 Ebm7 Abm Db");
+    expect_row(3, SCALE_MINOR, 0, "Ebm Fdim Gb Abm Bbm B Db");
+    expect_row(8, SCALE_MINOR, 0, "Abm Bbdim B Dbm Ebm E Gb");
+    expect_row(11, SCALE_MAJOR, 0, "B C#m D#m E F# G#m A#dim");
+    expect_row(6, SCALE_MAJOR, 0, "F# G#m A#m B C# D#m Fdim");
     expect_set(2, jazz, "Em9 A13 Dmaj9 Bm9 F#m7 B7b9 E9 Eb7");
     /* black keys in the set's mode: Cm7 not CmMaj7, Abmaj9 not Abmaj7#9, add9 -> 9, 7b9 kept */
     expect_set_vary(0, minor_pop, SCALE_MINOR, "Cm7 Abmaj7 Ebmaj7 Bb7 Fm7 Gm7 Cm9 Bb9");
@@ -1222,8 +1231,68 @@ static void test_clock(void) {
         e->destroy(s);
     }
 
-    /* a tempo change steps ppq back a little (0.12 beat here, every 50 blocks): no step plays twice, none is lost
-     * past the furthest position reached */
+    /* loops of a beat or less (a 1/4 or 3/16 bar loop) wrap back by less than a beat: still a wrap when the tempo
+     * has not changed, so the clock never stalls at the loop end: 4 steps a beat, every pass */
+    for (int v = 0; v < 2; v++) {
+        clk_loop = v ? 0.75 : 1.0; clk_jit = 7919;
+        s = clk_new(e, "2"); clk_reset();
+        send(e, s, 0x90, 36, 100); clk_run(e, s, (int)(20 * clk_loop * FPB / 128), 3);
+        CHECK(abs(clk_total - (int)(20 * 4 * clk_loop)) <= 1, "20 loops of %.2f beats: %d steps (want %d)", clk_loop, clk_total, (int)(20 * 4 * clk_loop));
+        send(e, s, 0x80, 36, 0); clk_run(e, s, 1, 3);
+        e->destroy(s);
+    }
+    clk_loop = 4.0;
+
+    /* a latched arp pressed at beat 2.1 of a 4-beat loop: from the second pass on it plays the whole loop, not only
+     * from beat 2.1 on (the press's first-step rule is placed on the song position the press was read from) */
+    s = clk_new(e, "2"); clk_reset();
+    e->set_param(s, "latch", "1");
+    clk_run(e, s, grid_blk(2.1), 3);
+    send(e, s, 0x90, 36, 100); send(e, s, 0x80, 36, 0);
+    clk_run(e, s, (int)(4 * FPB / 128) - grid_blk(2.1), 3);
+    clk_total = 0;
+    clk_run(e, s, (int)(3 * 4 * FPB / 128), 3);
+    CHECK(abs(clk_total - 48) <= 1, "latched arp on a loop: 16 steps a pass after the first (%d in 3 passes)", clk_total);
+    e->destroy(s);
+
+    /* an arp held from beat 10.1, the transport stopped, then played again from beat 0 with the key still down:
+     * every step from 0 */
+    s = clk_new(e, "2"); clk_reset();
+    clk_blk = grid_blk(10.1); clk_run(e, s, 1, 1);
+    send(e, s, 0x90, 36, 100); clk_run(e, s, 300, 1);
+    clk_run(e, s, 200, 4);
+    clk_blk = 0; clk_total = 0;
+    clk_run(e, s, (int)(8 * FPB / 128), 1);
+    CHECK(clk_total == 32, "arp held over a stop, played from 0: %d steps in 8 beats (want 32)", clk_total);
+    send(e, s, 0x80, 36, 0); clk_run(e, s, 1, 1);
+    e->destroy(s);
+
+    /* PATTERN 1 (x..x..x...x.x...) on a 4-beat loop: every pass starts on the pattern's first place. At 1/4 the step
+     * the wrap block's look-ahead plays is place 4 (no hit); the loop start's hit then plays a block later */
+    for (int v = 0; v < 2; v++) {
+        static const char *rates[2] = {"0", "1"};
+        static const int want[2] = {2, 3};   /* hits a pass: 1/4 places 0 3; 1/8 places 0 3 6 */
+        s = clk_new(e, "6"); clk_reset();
+        e->set_param(s, "rate", rates[v]); e->set_param(s, "latch", "1");
+        send(e, s, 0x90, 36, 100); send(e, s, 0x80, 36, 0);
+        int ok2 = 1, hits[4] = {0}, first[4] = {0};
+        for (int b = 0; b < (int)(4 * 4 * FPB / 128); b++) {
+            int was = clk_n, pass = (int)(clk_blk * 128 / FPB / 4.0);
+            clk_run(e, s, 1, 3);
+            if (clk_n > was && pass < 4) {
+                hits[pass]++;
+                if (clk_blk - 1 - (long)(pass * 4 * FPB / 128) <= 2) first[pass] = 1;
+            }
+            if (clk_n >= CLK_MAX) clk_n = 0;
+        }
+        for (int p = 1; p < 4; p++) ok2 &= hits[p] == want[v] && first[p];
+        CHECK(ok2, "pattern on a loop at rate %s: a hit at every pass's start (%d %d %d hits, start %d %d %d)", rates[v],
+              hits[1], hits[2], hits[3], first[1], first[2], first[3]);
+        e->destroy(s);
+    }
+
+    /* a tempo change steps ppq back a little (0.12 beat here, every 50 blocks, with the tempo moving): no step plays
+     * twice, none is lost past the furthest position reached */
     s = clk_new(e, "2"); clk_reset();
     send(e, s, 0x90, 36, 100);
     {
@@ -1231,7 +1300,7 @@ static void test_clock(void) {
         for (int b = 0; b < 4000; b++) {
             if (b && b % 50 == 0) back += 0.12;
             double ppq = b * 128 / FPB - back;
-            e->song_pos(s, ppq, 120.0, 1, 128);
+            e->song_pos(s, ppq, (b / 50) % 2 ? 120.02 : 120.0, 1, 128);
             e->render(s, blk, 128);
             clk_total += ons();
             ev_n = 0;
@@ -1249,6 +1318,50 @@ static void test_clock(void) {
     CHECK(clk_total == 16 && clk_sounding() == 16 && clk_on[1] == grid_blk(0.0625), "harp: 16 notes a 1/64 apart (%d, 2nd at %d)", clk_total, clk_n > 1 ? clk_on[1] : -1);
     send(e, s, 0x80, 36, 0); clk_run(e, s, 1, 1);
     CHECK(clk_sounding() == 0, "harp released (%d)", clk_sounding());
+    e->destroy(s);
+}
+
+/* A refused note-on may have reached a reader all the same (the port refuses if any one subscriber's queue is full,
+ * and still delivers to the others): its echo is still ours, not a key, and plays nothing */
+static void test_refused_echo(void) {
+    const mpc_engine_t *e = mpc_engine();
+    void *s = e->create(NULL);
+    run(e, s, 200);
+    e->set_param(s, "sound", "0"); run(e, s, 1);
+    ev_n = 0;
+    seq_out_test_fail(1, -EAGAIN);   /* the chord's first note: C3 (48) on ch 2 */
+    send(e, s, 0x90, 36, 100); run(e, s, 1);
+    CHECK(find_on(48) < 0 && ons() >= 3, "C3's note-on refused, the rest sent (%d on)", ons());
+    ev_n = 0;
+    send(e, s, 0x91, 48, 100); run(e, s, 2);
+    CHECK(ons() == 0, "the echo of the refused note-on plays nothing (%d on)", ons());
+    send(e, s, 0x81, 48, 0); send(e, s, 0x80, 36, 0); run(e, s, 2);
+    e->destroy(s);
+}
+
+/* BUTTONS + LATCH: re-pressing the latched chord's root stops it only if it would play the same chord; with other
+ * type buttons held it plays the new chord (C latched, then MIN + root I latches Cm) */
+static void test_buttons_latch(void) {
+    const mpc_engine_t *e = mpc_engine();
+    char b2[128];
+    void *s = e->create(NULL);
+    run(e, s, 200);
+    e->set_param(s, "sound", "0"); e->set_param(s, "extension", "0");
+    e->set_param(s, "input", "2"); e->set_param(s, "latch", "1"); run(e, s, 1);
+    ev_n = 0;
+    send(e, s, 0x90, 44, 100); run(e, s, 2); send(e, s, 0x80, 44, 0); run(e, s, 20);   /* root pad I */
+    CHECK(sounding_pcs() == PCS3(0, 4, 7), "BUTTONS latch: root I latches C (pcs %x)", sounding_pcs());
+    send(e, s, 0x90, 41, 100); run(e, s, 2);                                               /* MIN held */
+    CHECK(sounding_pcs() == PCS3(0, 4, 7), "a type button leaves the latched C (pcs %x)", sounding_pcs());
+    send(e, s, 0x90, 44, 100); run(e, s, 2); send(e, s, 0x80, 44, 0); run(e, s, 2); send(e, s, 0x80, 41, 0); run(e, s, 20);
+    e->get_param(s, "chord", b2, sizeof b2);
+    CHECK(sounding_pcs() == PCS3(0, 3, 7) && sounding() == 3, "MIN + root I again: Cm latched, not stopped (pcs %x, '%s')", sounding_pcs(), b2);
+    send(e, s, 0x90, 41, 100); run(e, s, 2);
+    send(e, s, 0x90, 44, 100); run(e, s, 2);
+    e->get_param(s, "chord", b2, sizeof b2);
+    CHECK(sounding() == 0 && !strcmp(b2, "STOPPED"), "MIN + root I once more: the same Cm, so it stops (%d, '%s')", sounding(), b2);
+    send(e, s, 0x80, 44, 0); run(e, s, 2); send(e, s, 0x80, 41, 0); run(e, s, 20);
+    CHECK(sounding() == 0, "and stays stopped (%d)", sounding());
     e->destroy(s);
 }
 
@@ -2077,6 +2190,8 @@ int main(void) {
     test_routing();
     test_rechord();
     test_clock();
+    test_buttons_latch();
+    test_refused_echo();
     test_late_echo();
     test_screen();
     test_theory_engine();

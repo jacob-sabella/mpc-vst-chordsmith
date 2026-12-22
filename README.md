@@ -33,8 +33,8 @@ from a script: [docs/chordsmith.mp4](docs/chordsmith.mp4) (two minutes, with cap
   leaves it as it is. CHORDS FROM = SET swaps
   them for one of 20 progression sets (Pop Axis, Neo Soul, Jazz ii-V-I, Lo-Fi, Trap Minor, Andalusian, …),
   transposed to the key. Each set has its own mode (Minor Pop is in minor, Dorian Groove in Dorian), which
-  spells its names (Ab, Eb, Bb in C minor, not G#, D#, A#; Db7 for Jazz's tritone sub) and colours its black
-  keys. CHORDS FROM = **CUSTOM** is a chord builder: eight chords of your own, one per pad
+  spells its names (Ab, Eb, Bb in C minor, not G#, D#, A#; Db7 for Jazz's tritone sub; Ebm, not D#m, with KEY
+  = Eb) and colours its black keys. CHORDS FROM = **CUSTOM** is a chord builder: eight chords of your own, one per pad
   (and per white key with PLAY FROM = KEYS), saved with the project. Tap a tile (or step EDIT) to pick the
   pad, then step ROOT and CHORD (44 qualities, from a major triad to m11 and 13, and 5 for a power chord); **COPY** takes the chords
   SCALE or SET last showed (remembered with the project), as a starting point to change a chord or two. The tiles sit like the pad bank
@@ -65,7 +65,7 @@ from a script: [docs/chordsmith.mp4](docs/chordsmith.mp4) (two minutes, with cap
   with it. With **PAD BUTTONS** on, pads 1-4 are the extensions, pads 5-8 the chord types and pads 9-16 the
   roots I-vii and I an octave up; keys play the chord on their own note. **LATCH** keeps a chord sounding
   after you let go, until the next one; pressing the key or pad that holds it again stops it (the bottom line
-  says `STOPPED`). **ONE CHORD** (on by default, here and on PERFORM) plays one chord at a time: a new chord
+  says `STOPPED`), unless other buttons are held, so that it would play another chord: then it plays that one. **ONE CHORD** (on by default, here and on PERFORM) plays one chord at a time: a new chord
   ends the one held, and letting it go brings back the newest chord still held, as a mono synth does with
   notes. Off, every key held sounds its own chord.
 - **PERFORM**: how a chord is played, in time with the project tempo: all at once (CHORD), loosely
@@ -148,14 +148,21 @@ still have to send the 15 notes above it).
 - VOICE LEAD now keeps the root as the lowest note in every project that has it on (the default), so a
   voice-led progression sounds different from before: the root is in the bass instead of whichever chord note
   was nearest.
-- Pressing the key or pad of a latched chord again stops it instead of playing it again.
+- Pressing the key or pad of a latched chord again stops it instead of playing it again (with PLAY FROM =
+  BUTTONS only when it would play the same chord).
+- KEY Eb or Ab in a minor scale (and a few other flat keys in modes whose key signature could go either way)
+  now spells its chords with flats, as the KEY option reads: Ebm Fdim Gb, where it read D#m Fdim F#.
 - The mod wheel, sustain pedal, pitch bend and channel pressure now reach the instrument on the port. A sustain
   pedal held on the keys now holds the instrument's notes after a chord is let go.
 - ALL OFF and an incoming all notes off now also send CC64 = 0, CC123 and CC120 on the port. Switching the
   preview synth off fades it out over one audio block instead of cutting it.
 - Note names on screen (the bottom line, SPLIT POINT) use MPC's octave numbers: 60 reads C3, where it read C4.
-- EXTENSION and CHORD TYPE have a new last option, POWER. Saved projects keep their choice, but automation
-  recorded on either (a host value from 0 to 1) may now land on a different option.
+- EXTENSION and CHORD TYPE have a new last option, POWER, and PLAY FROM a new last option, PADS+KEYS. The
+  CUSTOM chord editor's CHORD has one more quality (its range is now 0-43, was 0-42). Saved projects keep their
+  settings exactly. Automation recorded on any of these four (a host value from 0 to 1) does not: the same value
+  now falls on a different option, or between two, where it may move to the next one or be ignored, depending on
+  the value before it. For example, old PLAY FROM automation for KEYS can now select BUTTONS, and for BUTTONS
+  select PADS+KEYS; an old CHORD of 21 or more selects the quality after it. Record those lanes again.
 
 ## Building
 
