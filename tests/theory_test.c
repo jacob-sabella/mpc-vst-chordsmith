@@ -445,14 +445,16 @@ static void test_perform(void) {
     send(e, s, 0x90, 37, 100); run(e, s, 1);
     CHECK(offs() == 3 && ons() == 4, "m7 button re-chords (%d off, %d on)", offs(), ons());
     e->get_param(s, "chord", buf, sizeof buf); CHECK(!strncmp(buf, "Dm7 ", 4), "chord '%s'", buf);
-    /* and dim (pad 5) on top: Dm7b5; let go of dim and it is back to the key's chord */
+    /* and dim (pad 5) on top: Dm7b5; let go of dim and, RECHORD_MS (40 ms) later, it is back to the key's chord */
     send(e, s, 0x90, 40, 100); run(e, s, 1);
     e->get_param(s, "chord", buf, sizeof buf); CHECK(!strncmp(buf, "Dm7b5 ", 6), "dim + m7 '%s'", buf);
     send(e, s, 0x90, 42, 100); run(e, s, 1);   /* maj while dim held: the last type pressed wins */
     e->get_param(s, "chord", buf, sizeof buf); CHECK(!strncmp(buf, "D7 ", 3), "maj + m7 '%s'", buf);
     send(e, s, 0x80, 42, 0); run(e, s, 1);
+    e->get_param(s, "chord", buf, sizeof buf); CHECK(!strncmp(buf, "D7 ", 3), "a release waits before re-chording '%s'", buf);
+    run(e, s, 15);
     e->get_param(s, "chord", buf, sizeof buf); CHECK(!strncmp(buf, "Dm7b5 ", 6), "back to dim '%s'", buf);
-    send(e, s, 0x80, 40, 0); send(e, s, 0x80, 37, 0); run(e, s, 1);
+    send(e, s, 0x80, 40, 0); send(e, s, 0x80, 37, 0); run(e, s, 15);
     e->get_param(s, "chord", buf, sizeof buf); CHECK(!strncmp(buf, "Dm  ", 4), "buttons up -> Dm '%s'", buf);
     ev_n = 0;
     send(e, s, 0x80, 45, 0); run(e, s, 1);
@@ -523,9 +525,11 @@ static void test_perform(void) {
     ev_n = 0;
     send(e, s, 0x90, 60, 100); run(e, s, 1); send(e, s, 0x80, 60, 0); run(e, s, 10);
     CHECK(ons() == 3 && offs() == 0, "latched C holds (%d off)", offs());
+    /* a latched chord is frozen: a button pressed (to set up the next chord) and let go leaves it alone */
     send(e, s, 0x90, 37, 100); run(e, s, 1);
-    CHECK(offs() == 3 && ons() == 7, "a button re-chords the latched chord (%d off, %d on)", offs(), ons());
-    send(e, s, 0x80, 37, 0); run(e, s, 1);
+    CHECK(offs() == 0 && ons() == 3, "a button leaves the latched chord alone (%d off, %d on)", offs(), ons());
+    send(e, s, 0x80, 37, 0); run(e, s, 20);
+    CHECK(offs() == 0 && ons() == 3, "nor does its release (%d off, %d on)", offs(), ons());
     ev_n = 0;
     send(e, s, 0x90, 67, 100); run(e, s, 1);
     CHECK(offs() == 3 && ons() == 3 && ev[3][1] == 55, "the next chord ends it (%d off, %d on)", offs(), ons());
@@ -642,6 +646,160 @@ static void test_perform(void) {
     e->destroy(s);
 }
 
+/* notes held now: note-ons minus note-offs per channel and note since ev_n was last cleared */
+static int sounding(void) {
+    int bal[16][128], n = 0;
+    memset(bal, 0, sizeof bal);
+    for (int i = 0; i < ev_n; i++) bal[ev[i][0]][ev[i][1]] += ev[i][2] ? 1 : -1;
+    for (int c = 0; c < 16; c++) for (int k = 0; k < 128; k++) n += bal[c][k] > 0;
+    return n;
+}
+static int sounding_pcs(void) {
+    int bal[16][128], pcs = 0;
+    memset(bal, 0, sizeof bal);
+    for (int i = 0; i < ev_n; i++) bal[ev[i][0]][ev[i][1]] += ev[i][2] ? 1 : -1;
+    for (int c = 0; c < 16; c++) for (int k = 0; k < 128; k++) if (bal[c][k] > 0) pcs |= 1 << (k % 12);
+    return pcs;
+}
+#define PCS3(a, b, c) ((1 << (a)) | (1 << (b)) | (1 << (c)))
+
+/* Each note-off goes the way its note-on went, whatever the settings are by then; a note that plays nothing
+ * changes nothing; buttons and LATCH: a latched chord is frozen, a button let go re-chords only a root still
+ * held, after RECHORD_MS; with LATCH a new chord ends the others; a change of input settings ends held notes. */
+static void test_routing(void) {
+    const mpc_engine_t *e = mpc_engine();
+    char buf[256];
+    void *s = e->create(NULL);
+    e->set_param(s, "voice_lead", "0"); e->set_param(s, "extension", "0");   /* triads */
+    run(e, s, 200);
+
+    /* BUTTONS + LATCH: MIN (pad 6) + root I (pad 9), let go of the root, then MIN: still Cm, nothing new sent */
+    e->set_param(s, "input", "2"); e->set_param(s, "latch", "1"); run(e, s, 1);
+    ev_n = 0;
+    send(e, s, 0x90, 41, 100); send(e, s, 0x90, 44, 100); run(e, s, 1);
+    CHECK(ons() == 3 && sounding_pcs() == PCS3(0, 3, 7), "MIN + I = Cm (%d on, pcs %x)", ons(), sounding_pcs());
+    send(e, s, 0x80, 44, 0); run(e, s, 1);
+    send(e, s, 0x80, 41, 0); run(e, s, 30);
+    CHECK(ons() == 3 && offs() == 0 && sounding_pcs() == PCS3(0, 3, 7), "latched Cm survives MIN's release (%d on, %d off)", ons(), offs());
+    /* the type button pressed for the next chord leaves it alone too; the next root ends it */
+    send(e, s, 0x90, 42, 100); run(e, s, 1);   /* MAJ */
+    CHECK(ons() == 3 && offs() == 0, "MAJ pressed: latched Cm untouched (%d on, %d off)", ons(), offs());
+    send(e, s, 0x90, 46, 100); run(e, s, 1);   /* root iii, MAJ held: E */
+    CHECK(sounding() == 3 && sounding_pcs() == PCS3(4, 8, 11), "next chord E replaces Cm (pcs %x)", sounding_pcs());
+    send(e, s, 0x80, 42, 0); send(e, s, 0x80, 46, 0); run(e, s, 30);
+    CHECK(sounding_pcs() == PCS3(4, 8, 11), "E stays latched (pcs %x)", sounding_pcs());
+    e->set_param(s, "latch", "0"); run(e, s, 1);
+    CHECK(sounding() == 0, "LATCH off ends it (%d)", sounding());
+
+    /* no LATCH: MIN let go one block before the root: exactly the chord's 3 offs, no no-button chord in between */
+    ev_n = 0;
+    send(e, s, 0x90, 41, 100); send(e, s, 0x90, 44, 100); run(e, s, 1);
+    send(e, s, 0x80, 41, 0); run(e, s, 1);
+    send(e, s, 0x80, 44, 0); run(e, s, 30);
+    CHECK(ons() == 3 && offs() == 3, "roll-off release: no extra chord (%d on, %d off)", ons(), offs());
+    e->get_param(s, "trail", buf, sizeof buf); CHECK(!strcmp(buf, "PLAYED: Cm > E > Cm"), "no plain C in the trail (%s)", buf);
+    /* but a button let go while the root stays down re-chords it after the wait */
+    ev_n = 0;
+    send(e, s, 0x90, 41, 100); send(e, s, 0x90, 44, 100); run(e, s, 1);
+    send(e, s, 0x80, 41, 0); run(e, s, 1);
+    CHECK(ons() == 3 && offs() == 0, "release re-chord waits (%d on)", ons());
+    run(e, s, 15);
+    CHECK(ons() == 6 && offs() == 3 && sounding_pcs() == PCS3(0, 4, 7), "then the held root goes back to C (%d on, pcs %x)", ons(), sounding_pcs());
+    /* a root pressed inside the wait is already built with the buttons now held: not played twice */
+    send(e, s, 0x90, 45, 100); run(e, s, 1);
+    send(e, s, 0x90, 41, 100); run(e, s, 1); send(e, s, 0x80, 41, 0); run(e, s, 1);
+    int before = ons();
+    send(e, s, 0x90, 47, 100); run(e, s, 20);   /* root IV pressed 1 block after MIN let go */
+    CHECK(ons() == before + 3 + 3 + 3, "IV plays once, only the two older roots re-chord (%d new on, want 9)", ons() - before);
+    send(e, s, 0x80, 44, 0); send(e, s, 0x80, 45, 0); send(e, s, 0x80, 47, 0); run(e, s, 1);
+    CHECK(sounding() == 0, "all up (%d)", sounding());
+
+    /* a button held across a change of PLAY FROM, then let go: it doesn't stick */
+    ev_n = 0;
+    send(e, s, 0x90, 41, 100); run(e, s, 1);   /* MIN held */
+    e->set_param(s, "input", "0"); run(e, s, 1);
+    send(e, s, 0x80, 41, 0); run(e, s, 1);
+    e->set_param(s, "input", "2"); run(e, s, 1);
+    send(e, s, 0x90, 44, 100); run(e, s, 1);
+    CHECK(sounding_pcs() == PCS3(0, 4, 7), "no stuck MIN: root I plays C (pcs %x)", sounding_pcs());
+    send(e, s, 0x80, 44, 0); run(e, s, 1);
+    /* the reverse: a button held while PLAY FROM changes, its release in PADS mode plays and ends nothing */
+    send(e, s, 0x90, 40, 100); run(e, s, 1);   /* DIM held */
+    e->set_param(s, "input", "0");
+    send(e, s, 0x80, 40, 0); run(e, s, 1);
+    e->set_param(s, "input", "2");
+    send(e, s, 0x90, 44, 100); run(e, s, 1);
+    CHECK(sounding_pcs() == PCS3(0, 4, 7), "no stuck DIM (pcs %x)", sounding_pcs());
+    send(e, s, 0x80, 44, 0); run(e, s, 1);
+    CHECK(sounding() == 0, "buttons: all off (%d)", sounding());
+
+    /* a pad chord held while PLAY FROM goes to BUTTONS: it ends (not a stuck chord, not a stuck button) */
+    e->set_param(s, "input", "0"); run(e, s, 1);
+    ev_n = 0;
+    send(e, s, 0x90, 36, 100); run(e, s, 1);
+    CHECK(sounding() == 3, "pad 1 sounding (%d)", sounding());
+    e->set_param(s, "input", "2");
+    send(e, s, 0x80, 36, 0); run(e, s, 1);
+    CHECK(sounding() == 0, "pad 1 held across the switch to BUTTONS: ended (%d)", sounding());
+    send(e, s, 0x90, 44, 100); run(e, s, 1);
+    CHECK(sounding_pcs() == PCS3(0, 4, 7), "and pad 1's release pressed no button (pcs %x)", sounding_pcs());
+    send(e, s, 0x80, 44, 0); run(e, s, 1);
+    /* routed by the note-on even without a reset in between: PAD 1 NOTE moved in the same block */
+    e->set_param(s, "input", "0"); run(e, s, 1);
+    ev_n = 0;
+    send(e, s, 0x90, 36, 100); run(e, s, 1);
+    e->set_param(s, "pad_base", "48");
+    send(e, s, 0x80, 36, 0); run(e, s, 1);
+    CHECK(sounding() == 0, "PAD 1 NOTE moved while held: released (%d)", sounding());
+    e->set_param(s, "pad_base", "36"); run(e, s, 1);
+
+    /* KEYS: a chord key held while SPLIT goes on with the key above the split point */
+    e->set_param(s, "input", "1"); run(e, s, 1);
+    ev_n = 0;
+    send(e, s, 0x90, 72, 100); run(e, s, 1);
+    CHECK(sounding() == 3, "key C5 chord (%d)", sounding());
+    e->set_param(s, "split", "1");
+    send(e, s, 0x80, 72, 0); run(e, s, 1);
+    CHECK(sounding() == 0, "split turned on while held: chord ended (%d)", sounding());
+    /* a thru note held while SPLIT goes off */
+    ev_n = 0;
+    send(e, s, 0x90, 74, 100); run(e, s, 1);
+    CHECK(ons() == 1, "thru note (%d)", ons());
+    e->set_param(s, "split", "0"); run(e, s, 1);
+    send(e, s, 0x80, 74, 0); run(e, s, 1);
+    CHECK(sounding() == 0 && ons() == 1, "split off while a thru note is held: it ends, no chord (%d, %d on)", sounding(), ons());
+    /* the same with no render between the change and the note-off */
+    e->set_param(s, "split", "1"); run(e, s, 1);
+    ev_n = 0;
+    send(e, s, 0x90, 74, 100);
+    e->set_param(s, "split", "0");
+    send(e, s, 0x80, 74, 0); run(e, s, 1);
+    CHECK(sounding() == 0 && ons() == 1, "split off in the same block (%d, %d on)", sounding(), ons());
+    /* an unchanged value (a host re-sending it) ends nothing */
+    ev_n = 0;
+    send(e, s, 0x90, 60, 100); run(e, s, 1);
+    e->set_param(s, "split", "0"); e->set_param(s, "input", "1"); run(e, s, 1);
+    CHECK(sounding() == 3, "same values again: still held (%d)", sounding());
+    send(e, s, 0x80, 60, 0); run(e, s, 1);
+
+    /* PADS + LATCH: a key outside the pads changes nothing (the latched chord stays, the keys' channel too) */
+    e->set_param(s, "input", "0"); e->set_param(s, "latch", "1"); run(e, s, 1);
+    ev_n = 0;
+    send(e, s, 0x90, 36, 100); run(e, s, 1); send(e, s, 0x80, 36, 0); run(e, s, 1);
+    send(e, s, 0x95, 72, 100); run(e, s, 1); send(e, s, 0x85, 72, 0); run(e, s, 1);
+    CHECK(sounding() == 3 && ons() == 3 && offs() == 0, "not a pad: latched C still sounding (%d)", sounding());
+    /* legato: pad 2 pressed before pad 1 is let go: only Dm left, then and after both are up */
+    send(e, s, 0x90, 36, 100); run(e, s, 1);
+    send(e, s, 0x90, 37, 100); run(e, s, 1);
+    CHECK(sounding() == 3 && sounding_pcs() == PCS3(2, 5, 9), "legato: Dm replaces C (pcs %x)", sounding_pcs());
+    send(e, s, 0x80, 36, 0); run(e, s, 1);
+    send(e, s, 0x80, 37, 0); run(e, s, 10);
+    CHECK(sounding() == 3 && sounding_pcs() == PCS3(2, 5, 9), "legato: only Dm latched (pcs %x)", sounding_pcs());
+    e->set_param(s, "latch", "0"); run(e, s, 1);
+    CHECK(sounding() == 0, "LATCH off (%d)", sounding());
+    e->destroy(s);
+}
+
 /* What the device did (2026-10-06, Key 37): with MPC busy, our port's echoes came back later than the echo
  * window. A late echo of a quick key tap then played as a key: more chords, more echoes, and the keys' channel
  * taken for the echoes' own (status "SAME CH AS KEYS"). Late echoes must play nothing, however late. */
@@ -717,6 +875,7 @@ int main(void) {
     test_buttons();
     test_engine();
     test_perform();
+    test_routing();
     test_late_echo();
     test_synth_load();
     printf("%s\n", fails ? "FAILED" : "PASSED");

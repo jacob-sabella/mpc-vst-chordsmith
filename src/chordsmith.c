@@ -33,8 +33,11 @@ enum { PF_CHORD, PF_SLOP, PF_ARP_UP, PF_ARP_DOWN, PF_ARP_UPDOWN, PF_HARP, PF_PAT
 static const char *const PATTERNS[3] = {"x..x..x...x.x...", "x.x.x.x.x.x.x.x.", "x..x..x.x..x..x."};
 enum { NUM_RATES = 6 };
 static const float RATE_BEATS[NUM_RATES] = {1.0f, 0.5f, 1.0f / 3, 0.25f, 1.0f / 6, 0.125f};   /* 1/4 1/8 1/8T 1/16 1/16T 1/32 */
-/* the panic tap shares the slot tap mask above the slots */
-enum { TAP_PANIC = 31 };
+/* the panic and input-reset taps share the slot tap mask above the slots */
+enum { TAP_RESET = 30, TAP_PANIC = 31 };
+#define RECHORD_MS 40         /* a chord button let go re-chords the roots still held this much later (a roll-off changes nothing) */
+/* how an input note's note-on was handled, so its note-off goes the same way whatever the settings are by then */
+enum { RT_NONE, RT_CHORD, RT_THRU, RT_BUTTON = 16 };   /* RT_BUTTON + b: chord button pad b (0-7) */
 
 enum {
     P_KEY, P_SCALE, P_SOURCE, P_SET, P_EXT, P_VOICING, P_INVERSION, P_OCTAVE, P_VOICE_LEAD, P_BASS,
@@ -76,6 +79,7 @@ typedef struct {
     int perform, step;        /* PF_*; arp/pattern step counter */
     long step_len, next_step; /* frames per arp/pattern step, frame of the next one */
     int root_kind, root;      /* button chords: 1 = key (root = the note), 2 = pad (root = slot), for re-chording */
+    unsigned gen;             /* button chords: the inst_t btn_gen it was built with */
 } held_t;
 
 typedef struct {
@@ -100,6 +104,9 @@ typedef struct {
     unsigned btn_types;          /* bit t: type button t (BT_DIM..BT_SUS) held */
     int btn_last;                /* the type button pressed last that is still held, 0 = none */
     int btn_ext;                 /* BX_* bits of the extension pads held */
+    unsigned btn_gen;            /* bumped on every change of the buttons held: a held chord with an older gen is stale */
+    long rechord_at;             /* frame a button let go re-chords the stale held roots, 0 = none pending */
+    unsigned char route[128];    /* RT_*: how each input note still down was routed */
     char qbuf[32];               /* name of a button chord the quality table lacks */
     float bpm;                   /* host tempo, for arp/pattern/harp rates */
     unsigned rng;
@@ -375,7 +382,8 @@ static void play_key(inst_t *s, int note, int vel) {
  * together like chord buttons on a keyboard instrument. Pads 9-16 play roots I..vii and I up an octave of
  * KEY/SCALE; every key (any note outside the pad range) plays its own root. With no type button held the
  * screen's CHORD TYPE applies (AUTO: the chord the key/scale gives that root), and the screen's extension
- * switches add to the held ones. Changing buttons while a root is held re-chords it. */
+ * switches add to the held ones. Pressing a button while a root is held re-chords it at once; letting one go
+ * re-chords it RECHORD_MS later if the root is still down. A latched chord is never re-chorded. */
 static void button_play(inst_t *s, int id, int vel) {
     held_t *h = &s->held[id];
     int pc, shift, slot = -1, fl;
@@ -395,15 +403,16 @@ static void button_play(inst_t *s, int id, int vel) {
     chord_t c;
     button_chord(s->p[P_KEY], s->p[P_SCALE], pc, type, ext, &c, s->qbuf, sizeof s->qbuf, &fl);
     play_chord(s, id, slot, &c, shift, vel, 0, fl);
+    h->gen = s->btn_gen;
 }
 
+/* re-chord the roots still held whose chord was built with other buttons. A latched chord is frozen: it keeps
+ * the chord it was latched with until the next chord (buttons pressed to set up that next chord leave it alone). */
 static void rechord(inst_t *s) {
-    for (int id = 0; id < 128; id++)
-        if (s->held[id].active && s->held[id].root_kind) {
-            int latched = s->held[id].latched;
-            button_play(s, id, s->held[id].vel);
-            s->held[id].latched = latched;
-        }
+    for (int id = 0; id < 128; id++) {
+        held_t *h = &s->held[id];
+        if (h->active && h->root_kind && !h->latched && h->gen != s->btn_gen) button_play(s, id, h->vel);
+    }
 }
 
 static void button(inst_t *s, int b, int on) {
@@ -420,7 +429,11 @@ static void button(inst_t *s, int b, int on) {
             }
         }
     }
-    rechord(s);
+    s->btn_gen++;
+    /* a press re-chords the held roots now; a release only after RECHORD_MS, and only roots still held then:
+     * lifting the hand lets the buttons go a few ms before the root, which must not play a no-button chord */
+    if (on) { s->rechord_at = 0; rechord(s); }
+    else s->rechord_at = s->now + (long)RECHORD_MS * SR / 1000;
 }
 
 static void flush(inst_t *s, long until) {
@@ -474,12 +487,46 @@ static void panic(inst_t *s) {
     memset(s->thru_ch, -1, sizeof s->thru_ch);
     s->btn_types = 0;
     s->btn_last = s->btn_ext = 0;
+    s->btn_gen++;
+    s->rechord_at = 0;
+    memset(s->route, RT_NONE, sizeof s->route);
     s->echo_clash = 0;
     s->echo_seen = 0;
     synth_all_off(&s->synth);
     for (int ch = 0; ch < 16; ch++)
         for (int n = 0; n < 128; n++)
             if (s->ref[ch][n]) { s->ref[ch][n] = 0; send(s, ch, n, 0); }
+}
+
+/* PLAY FROM, PAD BUTTONS, PAD 1 NOTE or the split changed: what a note still down does on its note-off may
+ * no longer make sense, so end everything the keys hold now (latched chords and screen taps stay) and forget
+ * the buttons held */
+static void reset_input(inst_t *s) {
+    for (int id = 0; id < 128; id++)
+        if (s->held[id].active && !s->held[id].latched) release(s, id);
+    for (int n = 0; n < 128; n++)
+        if (s->thru_ch[n] >= 0) { note_off(s, s->thru_ch[n], n); s->thru_ch[n] = -1; }
+    memset(s->route, RT_NONE, sizeof s->route);
+    s->btn_types = 0;
+    s->btn_last = s->btn_ext = 0;
+    s->btn_gen++;
+    s->rechord_at = 0;
+}
+
+static void poll_reset(inst_t *s) {
+    if (atomic_fetch_and(&s->taps, ~(1u << TAP_RESET)) & (1u << TAP_RESET)) reset_input(s);
+}
+
+/* an input note let go: undo what its note-on did */
+static void route_off(inst_t *s, int note) {
+    int r = s->route[note];
+    s->route[note] = RT_NONE;
+    if (r == RT_THRU) thru_note(s, note, 0);
+    else if (r >= RT_BUTTON) button(s, r - RT_BUTTON, 0);
+    else if (r == RT_CHORD) {
+        if (s->p[P_LATCH] && s->held[note].active) s->held[note].latched = 1;
+        else release(s, note);   /* a no-op if a newer chord already ended it (LATCH) */
+    }
 }
 
 static void destroy(void *inst) {
@@ -495,6 +542,7 @@ static void midi(void *inst, const uint8_t *msg, int len) {
     int st = msg[0] & 0xf0, note = msg[1] & 127, vel = msg[2] & 127;
     if (st == 0xb0 && (note == 123 || note == 120)) { panic(s); return; }   /* all notes / sound off */
     if (st != 0x90 && st != 0x80) return;
+    poll_reset(s);   /* a settings change just before this note: apply it first */
     int on = st == 0x90 && vel > 0;
     /* MPC enables new MIDI ports for track input by default (MidiDevices.AutoEnableForTracks), so our own
      * port can feed straight back into this track: every chord note would come back as a key and play more
@@ -507,24 +555,24 @@ static void midi(void *inst, const uint8_t *msg, int len) {
         if (on && (msg[0] & 15) == s->in_ch && s->held[note].active && !s->held[note].release_at) s->echo_clash = 1;
         return;
     }
-    /* keys above the split point pass through (a melody over the chords) */
-    int thru = s->p[P_INPUT] == IN_KEYS && s->p[P_SPLIT] && note >= s->p[P_SPLIT_NOTE];
-    if (thru || s->thru_ch[note] >= 0) {   /* also a note held across a mode switch */
-        thru_note(s, note, on ? vel : 0);
-        if (thru) return;
+    if (!on) { route_off(s, note); return; }
+    /* what this note will do, from the settings now; its note-off follows the same route */
+    int d = note - s->p[P_PAD_BASE], r;
+    if (s->p[P_INPUT] == IN_KEYS && s->p[P_SPLIT] && note >= s->p[P_SPLIT_NOTE]) r = RT_THRU;   /* a melody over the chords */
+    else if (s->p[P_INPUT] == IN_BUTTONS && s->p[P_PAD_BTNS] && d >= 0 && d < NUM_SLOTS) r = RT_BUTTON + d;
+    else if (s->p[P_INPUT] == IN_PADS && (d < 0 || d >= 2 * NUM_SLOTS)) return;   /* not a pad: changes nothing */
+    else r = RT_CHORD;
+    if (s->route[note] && s->route[note] != r) {   /* a second note-on with no note-off between, routed otherwise now */
+        if (s->route[note] == RT_CHORD) { s->route[note] = RT_NONE; release(s, note); }
+        else route_off(s, note);
     }
-    int d = note - s->p[P_PAD_BASE];
-    if (s->p[P_INPUT] == IN_BUTTONS && s->p[P_PAD_BTNS] && d >= 0 && d < NUM_SLOTS) {
-        button(s, d, on);
-        return;
-    }
-    if (!on) {
-        if (s->p[P_LATCH] && s->held[note].active) s->held[note].latched = 1;
-        else release(s, note);
-        return;
-    }
+    s->route[note] = (unsigned char)r;
+    if (r == RT_THRU) { thru_note(s, note, vel); return; }
+    if (r >= RT_BUTTON) { button(s, r - RT_BUTTON, 1); return; }
     s->in_ch = msg[0] & 15;
-    release_latched(s, -1);
+    /* LATCH: a new chord ends every other one, latched or still held (legato chord changes) */
+    if (s->p[P_LATCH]) { for (int id = 0; id < NUM_IDS; id++) if (id != note) release(s, id); }
+    else release_latched(s, -1);
     if (s->p[P_INPUT] == IN_BUTTONS) {
         held_t *h = &s->held[note];
         h->root_kind = s->p[P_PAD_BTNS] && d >= NUM_SLOTS && d < 2 * NUM_SLOTS ? 2 : 1;
@@ -536,7 +584,6 @@ static void midi(void *inst, const uint8_t *msg, int len) {
         play_key(s, note, vel);
         return;
     }
-    if (d < 0 || d >= 2 * NUM_SLOTS) return;
     play(s, note, d % NUM_SLOTS, d / NUM_SLOTS, vel, 0);   /* pads 9-16: the same chords an octave up */
 }
 
@@ -544,6 +591,8 @@ static void render(void *inst, int16_t *out, int frames) {
     inst_t *s = inst;
     unsigned taps = atomic_exchange(&s->taps, 0);
     if (taps & (1u << TAP_PANIC)) panic(s);
+    if (taps & (1u << TAP_RESET)) reset_input(s);
+    if (s->rechord_at && s->now >= s->rechord_at) { s->rechord_at = 0; rechord(s); }
     if (!s->p[P_LATCH]) release_latched(s, -1);
     for (int i = 0; i < NUM_SLOTS; i++)
         if ((taps & (1u << i)) && s->now >= s->quiet_until) {
@@ -606,7 +655,12 @@ static void load_state(inst_t *s, const char *st) {
 static void set_param(void *inst, const char *key, const char *val) {
     inst_t *s = inst;
     int i = find_param(key), sl;
-    if (i >= 0) s->p[i] = clampi((int)lround(atof(val)), PDEF[i].min, PDEF[i].max);
+    if (i >= 0) {
+        int was = s->p[i];
+        s->p[i] = clampi((int)lround(atof(val)), PDEF[i].min, PDEF[i].max);
+        if (s->p[i] != was && (i == P_INPUT || i == P_PAD_BTNS || i == P_PAD_BASE || i == P_SPLIT || i == P_SPLIT_NOTE))
+            atomic_fetch_or(&s->taps, 1u << TAP_RESET);   /* the audio thread ends what the keys hold (reset_input) */
+    }
     else if ((sl = slot_index(key, "")) >= 0) {
         if (atof(val) > 0.5) atomic_fetch_or(&s->taps, 1u << sl);
         if (s->p[P_SOURCE] == SRC_CUSTOM && s->now >= s->quiet_until) s->p[P_EDIT] = sl;   /* a tap picks the slot to edit */
