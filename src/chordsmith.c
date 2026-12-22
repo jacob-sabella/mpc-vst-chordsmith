@@ -78,8 +78,9 @@ static const struct { const char *key; int min, max, def; } PDEF[NUM_P] = {
     {"last_src", 0, 1, 0},   /* not in params.json: saved in the state only, so COPY after a reload takes the same chords */
     /* ONE CHORD: a new chord ends the others held, and letting it go brings back the newest still held. PREVIEW AUTO:
      * the preview synth goes quiet once Chordsmith's notes come back into its track (the port is routed in MPC).
-     * Both default on; a project saved before they existed loads with them off (load_state), as it played. */
-    {"one_chord", 0, 1, 1}, {"sound_auto", 0, 1, 1},
+     * ONE CHORD defaults on, PREVIEW AUTO off (opt in: a track listening to all inputs hears the port and would
+     * mute the synth at once). A project saved before they existed loads with them off (load_state), as it played. */
+    {"one_chord", 0, 1, 1}, {"sound_auto", 0, 1, 0},
 };
 /* params added after a release: the value a saved state without them gets, so an old project plays as it did */
 static const struct { int p; int legacy; } ADDED[] = {{P_ONE_CHORD, 0}, {P_SOUND_AUTO, 0}};

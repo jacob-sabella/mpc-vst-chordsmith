@@ -44,7 +44,7 @@ from a script: [docs/chordsmith.mp4](docs/chordsmith.mp4) (two minutes, with cap
   note, spelled from the chord (Cdim is C Eb Gb). Note names use MPC's octave numbers, as its pads and
   keybed do: 36 = C1 (pad 1 by default), 60 = C3. A note that isn't a pad (PLAY FROM = PADS) plays nothing and the bottom line says so: `NOTE 72 IS
   NOT A PAD 36-51: SET PAD 1 NOTE`. Once Chordsmith's own notes come back into its track, the output line
-  adds `PORT ON`: MPC has the port enabled. With PREVIEW SYNTH's AUTO OFF on (the default), the preview synth
+  adds `PORT ON`: MPC has the port enabled. With PREVIEW SYNTH's AUTO OFF switched on (it is off by default), the preview synth
   then goes quiet, and the line reads `MIDI OUT CH 2, PORT ON (PREVIEW AUTO OFF)`.
 - **VOICE**: close, drop 2, drop 3 or spread voicings, inversions, octave, a bass note, and **voice
   leading** (each chord takes the inversion nearest the last one; pad 8, the tonic an octave up, stays an
@@ -85,7 +85,7 @@ from a script: [docs/chordsmith.mp4](docs/chordsmith.mp4) (two minutes, with cap
   **LEARN** and hit pad 1 to set it from the pad itself), the
   MIDI channel (2 by default; see below), ALL NOTES OFF, the port status, and the **preview synth** level:
   with PREVIEW SYNTH on (the default) Chordsmith plays its chords itself on a simple electric-piano-ish
-  synth, so you can try it without routing anything. **AUTO OFF** (on by default) turns it quiet by itself
+  synth, so you can try it without routing anything. **AUTO OFF** (off by default) turns it quiet by itself
   once Chordsmith's notes come back into its track, which means the MIDI port is on in MPC; ALL NOTES OFF
   doesn't bring it back. Turn AUTO OFF off to keep hearing it, or PREVIEW SYNTH off to never hear it. The SETUP Q-Links are the preview synth, its level, KEY MAP and SPLIT POINT; PAD 1 NOTE and
   the MIDI channel are only on their steppers, so a brushed knob can't move them. PLAY FROM = KEYS plays chords from the MPC's keybed (MPC Key 37/61) or any MIDI keyboard on
@@ -114,7 +114,7 @@ MPC OS ignores a plugin's VST MIDI output, so Chordsmith sends its notes through
 2. Preferences → MIDI: enable **Track** on "Chordsmith MIDI Out" (MPC finds the port by itself, without a restart).
 3. On the track with the instrument you want to hear, set its MIDI input to that port and turn monitoring on.
 
-With AUTO OFF on (the default), the preview synth goes quiet by itself once step 2 is done and a chord's
+With AUTO OFF switched on, the preview synth goes quiet by itself once step 2 is done and a chord's
 notes come back into Chordsmith's track. Otherwise turn PREVIEW SYNTH off (PLAY or SETUP tab), or you'll hear
 the preview synth on Chordsmith's track as well.
 
@@ -143,7 +143,7 @@ still have to send the 15 notes above it).
 
 ### Changes in behaviour for projects saved by earlier releases
 
-- New instances start with PLAY FROM = PADS+KEYS, ONE CHORD on and AUTO OFF on. A project saved before
+- New instances start with PLAY FROM = PADS+KEYS, ONE CHORD on and AUTO OFF off. A project saved before
   ONE CHORD and AUTO OFF existed loads with both off, so it plays as it did; its PLAY FROM is its own.
 - VOICE LEAD now keeps the root as the lowest note in every project that has it on (the default), so a
   voice-led progression sounds different from before: the root is in the bass instead of whichever chord note

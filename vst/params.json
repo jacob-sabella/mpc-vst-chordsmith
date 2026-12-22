@@ -674,7 +674,7 @@
         "Off",
         "On"
       ],
-      "default": 1,
+      "default": 0,
       "qlink_ticks": 6
     },
     {

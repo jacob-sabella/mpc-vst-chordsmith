@@ -1560,6 +1560,7 @@ static void test_screen(void) {
     /* the clash names the channel that clashed: BASS CH on the keys' channel */
     s = e->create(NULL);
     run(e, s, 200);
+    e->set_param(s, "sound_auto", "1");
     e->set_param(s, "bass", "1"); e->set_param(s, "bass_ch", "1");
     send(e, s, 0x90, 36, 100); run(e, s, 1);   /* pad 1 on ch 1: the bass C2 = 36 goes out on ch 1 */
     e->get_param(s, "bass_ch_name", b2, sizeof b2); CHECK(!strcmp(b2, "1 = KEYS' CH"), "bass channel warns '%s'", b2);
@@ -1706,11 +1707,11 @@ static void test_setup_traps(void) {
     voice_chord(&c, &o, &prev, &v);
     CHECK(v.note[0] % 12 == 9 && v.n == 5, "with BASS NOTE: the added bass is the root (%d, %d notes)", v.note[0], v.n);
 
-    /* fresh defaults: PLAY FROM = PADS+KEYS, ONE CHORD on, PREVIEW AUTO OFF on */
+    /* fresh defaults: PLAY FROM = PADS+KEYS, ONE CHORD on, PREVIEW AUTO OFF off */
     void *s = e->create(NULL);
     e->get_param(s, "input", b2, sizeof b2); CHECK(!strcmp(b2, "3"), "default PLAY FROM = PADS+KEYS (%s)", b2);
     e->get_param(s, "one_chord", b2, sizeof b2); CHECK(!strcmp(b2, "1"), "default ONE CHORD on (%s)", b2);
-    e->get_param(s, "sound_auto", b2, sizeof b2); CHECK(!strcmp(b2, "1"), "default PREVIEW AUTO OFF on (%s)", b2);
+    e->get_param(s, "sound_auto", b2, sizeof b2); CHECK(!strcmp(b2, "0"), "default PREVIEW AUTO OFF off (%s)", b2);
     run(e, s, 200);
 
     /* default voicing (7TH, VOICE LEAD on): Am7 after C has A at the bottom, not C (C6) */
@@ -1818,9 +1819,17 @@ static void test_setup_traps(void) {
     send(e, s, 0x80, 72, 0); run(e, s, 1);
     e->destroy(s);
 
-    /* PREVIEW AUTO OFF: the synth plays until our notes come back, then goes quiet; ALL NOTES OFF doesn't bring it back */
+    /* PREVIEW AUTO OFF (opt in): the synth plays until our notes come back, then goes quiet; ALL NOTES OFF doesn't bring it back */
     s = e->create(NULL);
     run(e, s, 200);
+    send(e, s, 0x90, 36, 100);
+    send(e, s, 0x91, 48, 100);   /* with AUTO OFF off (the default) an echo leaves the synth playing */
+    CHECK(peak_of(e, s, 20) > 1000, "default: an echo doesn't mute the preview synth");
+    send(e, s, 0x80, 36, 0); run(e, s, 1);
+    e->destroy(s);
+    s = e->create(NULL);
+    run(e, s, 200);
+    e->set_param(s, "sound_auto", "1");
     send(e, s, 0x90, 36, 100);
     CHECK(peak_of(e, s, 20) > 1000, "preview synth plays before any echo");
     send(e, s, 0x91, 48, 100);   /* the echo of C3 on channel 2 */
@@ -1847,7 +1856,7 @@ static void test_setup_traps(void) {
     void *s3 = e->create(NULL);
     e->set_param(s3, "state", "");   /* the Default preset: an empty chunk */
     e->get_param(s3, "one_chord", b2, sizeof b2); CHECK(!strcmp(b2, "1"), "empty state (Default preset) keeps ONE CHORD on (%s)", b2);
-    e->get_param(s3, "sound_auto", b2, sizeof b2); CHECK(!strcmp(b2, "1"), "empty state keeps AUTO OFF on (%s)", b2);
+    e->get_param(s3, "sound_auto", b2, sizeof b2); CHECK(!strcmp(b2, "0"), "empty state: AUTO OFF off (%s)", b2);
     e->destroy(s3);
     e->set_param(s, "sound_auto", "1");
     e->get_param(s, "state", buf, sizeof buf);
