@@ -336,7 +336,8 @@
       "min": 0,
       "max": 127,
       "default": 60,
-      "display": "int"
+      "display": "int",
+      "qlink_ticks": 3
     },
     {
       "key": "split_note_prev",

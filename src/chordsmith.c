@@ -49,7 +49,9 @@ enum {
     P_STRUM, P_STRUM_DIR, P_VEL_MODE, P_VELOCITY, P_INPUT, P_PAD_BASE, P_CHANNEL,
     P_KEY_MAP, P_SPLIT, P_SPLIT_NOTE, P_SOUND, P_LEVEL,
     P_CTYPE, P_X6, P_XM7, P_XMAJ7, P_X9, P_PAD_BTNS, P_LATCH, P_VDIAL, P_PERFORM, P_RATE, P_BASS_CH,
-    P_EDIT, P_CROOT, P_CQUAL = P_CROOT + NUM_SLOTS, NUM_P = P_CQUAL + NUM_SLOTS   /* CUSTOM: root and quality per slot */
+    P_EDIT, P_CROOT, P_CQUAL = P_CROOT + NUM_SLOTS,   /* CUSTOM: root and quality per slot */
+    P_LAST_SRC = P_CQUAL + NUM_SLOTS,   /* hidden: SCALE or SET, whichever showed last (what COPY takes into CUSTOM) */
+    NUM_P
 };
 static const struct { const char *key; int min, max, def; } PDEF[NUM_P] = {
     {"key", 0, 11, 0}, {"scale", 0, NUM_SCALES - 1, SCALE_MAJOR}, {"source", 0, 2, 0},
@@ -67,6 +69,7 @@ static const struct { const char *key; int min, max, def; } PDEF[NUM_P] = {
     {"cust_root_5", 0, 11, 0}, {"cust_root_6", 0, 11, 0}, {"cust_root_7", 0, 11, 0}, {"cust_root_8", 0, 11, 0},
     {"cust_qual_1", 0, 127, 0}, {"cust_qual_2", 0, 127, 0}, {"cust_qual_3", 0, 127, 0}, {"cust_qual_4", 0, 127, 0},
     {"cust_qual_5", 0, 127, 0}, {"cust_qual_6", 0, 127, 0}, {"cust_qual_7", 0, 127, 0}, {"cust_qual_8", 0, 127, 0},
+    {"last_src", 0, 1, 0},   /* not in params.json: saved in the state only, so COPY after a reload takes the same chords */
 };
 enum { SRC_SCALE, SRC_SET, SRC_CUSTOM };
 enum { TRAIL_N = 8, TRAIL_LEN = 12 };
@@ -131,10 +134,9 @@ typedef struct {
     unsigned rng;
     int in_ch;                   /* channel the last key/pad came in on */
     int echo_seen;               /* our port's notes come back (it is enabled as a track input) */
-    int last_src;                /* SCALE or SET, whichever showed last: what COPY takes into CUSTOM */
-    char trail[TRAIL_N][TRAIL_LEN];   /* the last chords played, oldest first (the PLAYED line) */
+    char trail[TRAIL_N][TRAIL_LEN];   /* the last chords played, oldest first (the PLAYED line shows them newest first) */
     int trail_n;
-    int echo_clash;              /* our port echoed back on the keys' own channel: MPC merges those notes */
+    int echo_clash;              /* our port echoed back on the keys' own channel (that channel, 1-16; 0 = none): MPC merges those notes */
 } inst_t;
 
 static const char *const NAMES[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
@@ -194,7 +196,7 @@ static void check_clash(inst_t *s) {
     int ch = s->in_ch;
     for (int n = 0; n < 128; n++)
         if (s->pend_on[ch][n] && s->ref[ch][n] && s->held[n].active && !s->held[n].release_at &&
-            s->now - s->on_at[ch][n] > ECHO_FRAMES) { s->echo_clash = 1; return; }
+            s->now - s->on_at[ch][n] > ECHO_FRAMES) { s->echo_clash = ch + 1; return; }
 }
 
 static void note_on(inst_t *s, int ch, int n, int vel) {
@@ -244,14 +246,14 @@ static void set_text(inst_t *s, const chord_t *c, const voicing_t *v, int fl) {
 static void copy_chords(inst_t *s) {
     for (int i = 0; i < NUM_SLOTS; i++) {
         chord_t c;
-        source_chord(s, s->last_src, i, &c);
+        source_chord(s, s->p[P_LAST_SRC], i, &c);
         int q = quality_of(&c);
         if (q < 0) continue;
         s->p[P_CROOT + i] = c.root;
         s->p[P_CQUAL + i] = q;
     }
     int w = 1 - atomic_load(&s->text_idx);
-    if (s->last_src == SRC_SET) snprintf(s->text[w], sizeof s->text[0], "COPIED: %s", CHORD_SETS[clampi(s->p[P_SET], 0, NUM_CHORD_SETS - 1)].name);
+    if (s->p[P_LAST_SRC] == SRC_SET) snprintf(s->text[w], sizeof s->text[0], "COPIED: %s", CHORD_SETS[clampi(s->p[P_SET], 0, NUM_CHORD_SETS - 1)].name);
     else snprintf(s->text[w], sizeof s->text[0], "COPIED: %s %s", pc_name(s->p[P_KEY], flats(s)), SCALE_NAMES[s->p[P_SCALE]]);
     atomic_store(&s->text_idx, w);
 }
@@ -563,8 +565,8 @@ static void play_key(inst_t *s, int note, int vel) {
  * Pads 1-4 are extension buttons (6, m7, maj7, 9), pads 5-8 chord type buttons (dim, m, maj, sus4), held
  * together like chord buttons on a keyboard instrument. Pads 9-16 play roots I..vii and I up an octave of
  * KEY/SCALE; every key (any note outside the pad range) plays its own root. With no type button held the
- * screen's CHORD TYPE applies (AUTO: the chord the key/scale gives that root), and the screen's extension
- * switches add to the held ones. Pressing a button while a root is held re-chords it at once; letting one go
+ * screen's CHORD TYPE applies (AUTO: the chord the key/scale gives that root, at the PLAY tab's EXTENSION
+ * unless an extension is added), and the screen's extension switches add to the held ones. No tile lights. Pressing a button while a root is held re-chords it at once; letting one go
  * re-chords it RECHORD_MS later if the root is still down; turning CHORD TYPE or an ADD switch on screen
  * re-chords it in the next block. A re-chord sends only the notes that change and keeps the arp/pattern in
  * time (rechord_diff). A latched chord is never re-chorded. */
@@ -575,8 +577,7 @@ static void button_play(inst_t *s, int id, int vel, int re) {
         chord_t d;
         diatonic_chord(s->p[P_KEY], s->p[P_SCALE], h->root % 7, EXT_TRIAD, &d);
         pc = d.root;
-        shift = h->root == 7;
-        slot = h->root;
+        shift = h->root == 7;   /* no tile lights: the tiles show CHORDS FROM, which may not be what a root pad plays */
     } else {
         pc = h->root % 12;
         shift = clampi(h->root / 12 - 5, -1, 1);
@@ -585,7 +586,9 @@ static void button_play(inst_t *s, int id, int vel, int re) {
     int ext = s->btn_ext | (s->p[P_X6] ? BX_6 : 0) | (s->p[P_XM7] ? BX_M7 : 0) | (s->p[P_XMAJ7] ? BX_MAJ7 : 0) |
               (s->p[P_X9] ? BX_9 : 0);
     chord_t c;
-    button_chord(s->p[P_KEY], s->p[P_SCALE], pc, type, ext, &c, s->qbuf, sizeof s->qbuf, &fl);
+    if (type == BT_AUTO && !(ext & (BX_6 | BX_M7 | BX_MAJ7 | BX_9)))   /* AUTO, nothing added: the key's chord at EXTENSION */
+        key_chord(s->p[P_KEY], s->p[P_SCALE], pc, s->p[P_EXT], &c, &fl);
+    else button_chord(s->p[P_KEY], s->p[P_SCALE], pc, type, ext, &c, s->qbuf, sizeof s->qbuf, &fl);
     if (re && h->active) rechord_diff(s, id, slot, &c, shift, fl);   /* only the notes that change */
     else play_chord(s, id, slot, &c, shift, vel, 0, fl);
     h->gen = s->btn_gen;
@@ -661,7 +664,6 @@ static void *create(const char *dir) {
     s->last_step_at = -SR;
     s->rng = 0x9e3779b9u;
     s->in_ch = -1;
-    s->last_src = SRC_SCALE;
     copy_chords(s);   /* CUSTOM starts as the C major 7ths, not eight C majors */
     snprintf(s->text[0], sizeof s->text[0], "PLAY A PAD, OR TAP A CHORD");
     atomic_store(&s->text_idx, 0);
@@ -741,7 +743,7 @@ static void midi(void *inst, const uint8_t *msg, int len) {
     if (echoed(s, msg[0] & 15, note, on)) {
         /* if it comes back on the channel the keys use, MPC merges it with a key held on the same note and
          * that key's note-off never arrives: the chord would hang. Say so on screen. */
-        if (on && (msg[0] & 15) == s->in_ch && s->held[note].active && !s->held[note].release_at) s->echo_clash = 1;
+        if (on && (msg[0] & 15) == s->in_ch && s->held[note].active && !s->held[note].release_at) s->echo_clash = s->in_ch + 1;
         return;
     }
     if (!on) { route_off(s, note); return; }
@@ -749,7 +751,12 @@ static void midi(void *inst, const uint8_t *msg, int len) {
     int d = note - s->p[P_PAD_BASE], r;
     if (s->p[P_INPUT] == IN_KEYS && s->p[P_SPLIT] && note >= s->p[P_SPLIT_NOTE]) r = RT_THRU;   /* a melody over the chords */
     else if (s->p[P_INPUT] == IN_BUTTONS && s->p[P_PAD_BTNS] && d >= 0 && d < NUM_SLOTS) r = RT_BUTTON + d;
-    else if (s->p[P_INPUT] == IN_PADS && (d < 0 || d >= 2 * NUM_SLOTS)) return;   /* not a pad: changes nothing */
+    else if (s->p[P_INPUT] == IN_PADS && (d < 0 || d >= 2 * NUM_SLOTS)) {   /* not a pad: changes nothing, but says so */
+        int w = 1 - atomic_load(&s->text_idx), b = s->p[P_PAD_BASE];
+        snprintf(s->text[w], sizeof s->text[0], "NOTE %d IS NOT A PAD %d-%d: SET PAD 1 NOTE", note, b, b + 2 * NUM_SLOTS - 1);
+        atomic_store(&s->text_idx, w);
+        return;
+    }
     else r = RT_CHORD;
     if (s->route[note] && s->route[note] != r) {   /* a second note-on with no note-off between, routed otherwise now */
         if (s->route[note] == RT_CHORD) { s->route[note] = RT_NONE; release(s, note); }
@@ -838,7 +845,7 @@ static int slot_index(const char *key, const char *suffix) {
 static void set_param(void *inst, const char *key, const char *val);
 
 static void load_state(inst_t *s, const char *st) {
-    char buf[1024], *save = NULL;
+    char buf[2048], *save = NULL;
     snprintf(buf, sizeof buf, "%s", st);
     for (char *kv = strtok_r(buf, ";", &save); kv; kv = strtok_r(NULL, ";", &save)) {
         char *eq = strchr(kv, '=');
@@ -855,13 +862,16 @@ static void set_param(void *inst, const char *key, const char *val) {
     if (i >= 0) {
         int was = s->p[i];
         s->p[i] = clampi((int)lround(atof(val)), PDEF[i].min, PDEF[i].max);
-        if (s->p[i] != was && (i == P_INPUT || i == P_PAD_BTNS || i == P_PAD_BASE || i == P_SPLIT || i == P_SPLIT_NOTE))
+        /* SPLIT POINT only matters with the split on in KEYS (it is on a Q-Link: a brush elsewhere must end nothing) */
+        if (s->p[i] != was && (i == P_INPUT || i == P_PAD_BTNS || i == P_PAD_BASE || i == P_SPLIT ||
+                               (i == P_SPLIT_NOTE && s->p[P_SPLIT] && s->p[P_INPUT] == IN_KEYS)))
             atomic_fetch_or(&s->taps, 1u << TAP_RESET);   /* the audio thread ends what the keys hold (reset_input) */
         if (s->p[i] != was && (i == P_CTYPE || i == P_X6 || i == P_XM7 || i == P_XMAJ7 || i == P_X9 || i == P_EXT))
             atomic_fetch_or(&s->taps, 1u << TAP_RECHORD);   /* the audio thread re-chords the held button roots */
     }
     else if ((sl = slot_index(key, "")) >= 0) {
-        if (atof(val) > 0.5) atomic_fetch_or(&s->taps, 1u << sl);
+        /* any value: a tile is a toggle on the host, so a tap on a lit tile sends 0 (the wrapper drops its own _on echoes) */
+        atomic_fetch_or(&s->taps, 1u << sl);
         if (s->p[P_SOURCE] == SRC_CUSTOM && s->now >= s->quiet_until) s->p[P_EDIT] = sl;   /* a tap picks the slot to edit */
     }
     else if (!strcmp(key, "edit_root")) s->p[P_CROOT + s->p[P_EDIT]] = clampi((int)lround(atof(val)), 0, 11);
@@ -871,11 +881,14 @@ static void set_param(void *inst, const char *key, const char *val) {
     else if (!strcmp(key, "state")) load_state(s, val);
     else if (!strcmp(key, "lfo_bpm")) s->bpm = (float)atof(val);   /* the host tempo (vst.json HAS_LFO_BPM) */
     else if (!strcmp(key, "transport")) { if (atof(val) < 0.5) atomic_fetch_or(&s->taps, 1u << TAP_STOP); }   /* HAS_TRANSPORT */
-    if (i == P_CHANNEL) s->echo_clash = 0;
+    if (i == P_CHANNEL || i == P_BASS_CH) s->echo_clash = 0;   /* either may have been the one on the keys' channel */
     if (i == P_SET) s->p[P_SET] = clampi(s->p[P_SET], 0, NUM_CHORD_SETS - 1);
-    if (i == P_SOURCE && s->p[P_SOURCE] != SRC_CUSTOM) s->last_src = s->p[P_SOURCE];
+    if (i == P_SOURCE && s->p[P_SOURCE] != SRC_CUSTOM) s->p[P_LAST_SRC] = s->p[P_SOURCE];
     if (i >= P_CQUAL && i < P_CQUAL + NUM_SLOTS) s->p[i] = clampi(s->p[i], 0, quality_count() - 1);
 }
+
+/* the echo clash is on the bass's channel, not MIDI CH's (BASS NOTE sends the bass there) */
+static int clash_is_bass(const inst_t *s) { return s->p[P_CHANNEL] != s->echo_clash && s->p[P_BASS_CH] == s->echo_clash; }
 
 static int get_param(void *inst, const char *key, char *buf, int len) {
     inst_t *s = inst;
@@ -900,13 +913,16 @@ static int get_param(void *inst, const char *key, char *buf, int len) {
         return snprintf(buf, len, "%s", q && *q ? q : "maj") + 1;
     }
     if (!strcmp(key, "copy")) return snprintf(buf, len, "0") + 1;
-    if (!strcmp(key, "trail")) {   /* "PLAYED: Cmaj7 > Am7 > ...": the newest that fit in the readout's 47 characters */
-        int from = s->trail_n, used = 8;
-        while (from > 0 && used + (int)strlen(s->trail[from - 1]) + 3 <= 47) used += (int)strlen(s->trail[--from]) + 3;
+    if (!strcmp(key, "trail")) {   /* "PLAYED: Am7 < G7 < ...": newest first, as many as fit in the readout's 47 characters */
         int n = snprintf(buf, len, "PLAYED: ");
-        if (from == s->trail_n) return snprintf(buf + n, len - n, "-") + n + 1;
-        for (int i = from; i < s->trail_n && n < len; i++) n += snprintf(buf + n, len - n, "%s%s", i > from ? " > " : "", s->trail[i]);
-        return n + 1;
+        if (!s->trail_n) return snprintf(buf + n, len - n, "-") + n + 1;
+        for (int i = s->trail_n - 1, used = 8; i >= 0 && n < len; i--) {
+            int w = (int)strlen(s->trail[i]) + (i < s->trail_n - 1 ? 3 : 0);
+            if (used + w > 47) break;
+            used += w;
+            n += snprintf(buf + n, len - n, "%s%s", i < s->trail_n - 1 ? " < " : "", s->trail[i]);
+        }
+        return (n < len ? n : len - 1) + 1;
     }
     if ((sl = slot_index(key, "_on")) >= 0) {
         int on = 0;
@@ -922,23 +938,30 @@ static int get_param(void *inst, const char *key, char *buf, int len) {
             int n = s->p[P_SPLIT_NOTE];
         return snprintf(buf, len, "%s%d", flats(s) ? pc_name(n % 12, 1) : NAMES[n % 12], n / 12 - 1) + 1;
     }
-    if (!strcmp(key, "status"))
-        return snprintf(buf, len, "%s", s->echo_clash ? "SAME CH AS KEYS: CHANGE"
-                                                      : seq_out_status()) + 1;
-    if (!strcmp(key, "bass_ch_name"))
-        return (s->p[P_BASS_CH] ? snprintf(buf, len, "%d", s->p[P_BASS_CH]) : snprintf(buf, len, "SAME")) + 1;
+    if (!strcmp(key, "status")) {
+        if (s->echo_clash) return snprintf(buf, len, "%s CH = KEYS: CHANGE", clash_is_bass(s) ? "BASS" : "MIDI") + 1;
+        return snprintf(buf, len, "%s", s->echo_seen && s->port_ok ? "MIDI OUT: PORT ON IN MPC" : seq_out_status()) + 1;
+    }
+    if (!strcmp(key, "bass_ch_name")) {   /* the bass on the channel the keys come in on: MPC would merge its echo */
+        if (!s->p[P_BASS_CH]) return snprintf(buf, len, "SAME") + 1;
+        if (s->p[P_BASS_CH] == s->in_ch + 1) return snprintf(buf, len, "%d = KEYS' CH", s->p[P_BASS_CH]) + 1;
+        return snprintf(buf, len, "%d", s->p[P_BASS_CH]) + 1;
+    }
     if (!strcmp(key, "panic")) return snprintf(buf, len, "0") + 1;
     if (!strcmp(key, "output")) {   /* where the chords go (PLAY tab); the wrapper shows up to 47 characters */
         int ch = clampi(s->p[P_CHANNEL], 1, 16);
-        if (s->echo_clash) return snprintf(buf, len, "MIDI CH %d IS THE KEYS' CHANNEL: CHANGE IT", ch) + 1;
+        if (s->echo_clash)
+            return snprintf(buf, len, "%s CH %d IS THE KEYS' CHANNEL: CHANGE IT", clash_is_bass(s) ? "BASS" : "MIDI", s->echo_clash) + 1;
         if (!s->port_ok) return snprintf(buf, len, "%s", s->p[P_SOUND] ? "PREVIEW SYNTH ONLY (NO MIDI PORT)"
                                                                        : "SILENT: NO MIDI PORT, PREVIEW SYNTH OFF") + 1;
-        if (s->p[P_SOUND]) return snprintf(buf, len, "PREVIEW SYNTH + MIDI OUT CH %d", ch) + 1;
-        return snprintf(buf, len, "MIDI OUT CH %d ONLY (PREVIEW SYNTH OFF)", ch) + 1;
+        /* our notes came back as input: MPC has the port enabled (Preferences > MIDI). No echo says nothing (the
+         * track's input may just not include the port), so only the good news shows. */
+        if (s->p[P_SOUND]) return snprintf(buf, len, "PREVIEW SYNTH + MIDI OUT CH %d%s", ch, s->echo_seen ? " (PORT ON)" : "") + 1;
+        return snprintf(buf, len, "MIDI OUT CH %d%s (PREVIEW SYNTH OFF)", ch, s->echo_seen ? ", PORT ON" : " ONLY") + 1;
     }
     if (!strcmp(key, "buttons_hint")) {
         if (s->p[P_INPUT] != IN_BUTTONS) return snprintf(buf, len, "SET PLAY FROM TO BUTTONS TO USE THESE") + 1;
-        return snprintf(buf, len, "%s", s->p[P_PAD_BTNS] ? "PADS 1-8 = TYPES, PADS 9-16 + KEYS = ROOTS"
+        return snprintf(buf, len, "%s", s->p[P_PAD_BTNS] ? "1-4 ADD 6 m7 M7 9, 5-8 DIM m MAJ SUS4, 9+ ROOTS"
                                                         : "PICK A TYPE, PLAY ROOTS ON PADS OR KEYS") + 1;
     }
     if (!strcmp(key, "state")) {

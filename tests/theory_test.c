@@ -394,18 +394,18 @@ static void test_engine(void) {
     e->set_param(s4, "source", "2"); e->set_param(s4, "copy", "1");
     e->get_param(s4, "slot_1", buf, sizeof buf); CHECK(!strcmp(buf, "1  Am7"), "copied A minor pad 1 (%s)", buf);
     e->get_param(s4, "chord", buf, sizeof buf); CHECK(!strcmp(buf, "COPIED: A Minor"), "copy names the scale (%s)", buf);
-    /* the PLAYED trail: oldest first, repeats folded, the newest kept within 47 characters */
+    /* the PLAYED trail: newest first, repeats folded, as many as fit in 47 characters */
     e->get_param(s4, "trail", buf, sizeof buf); CHECK(strstr(buf, "PLAYED: ") == buf, "trail starts with PLAYED: (%s)", buf);
     e->set_param(s4, "source", "0"); e->set_param(s4, "scale", "0"); e->set_param(s4, "key", "0");
     void *s5 = e->create(NULL);
     e->get_param(s5, "trail", buf, sizeof buf); CHECK(!strcmp(buf, "PLAYED: -"), "empty trail (%s)", buf);
     for (int i = 0; i < 3; i++) { send(e, s5, 0x90, 36 + i, 100); run(e, s5, 1); send(e, s5, 0x80, 36 + i, 0); run(e, s5, 1); }
     send(e, s5, 0x90, 38, 100); run(e, s5, 1); send(e, s5, 0x80, 38, 0); run(e, s5, 1);   /* Em7 again: folded */
-    e->get_param(s5, "trail", buf, sizeof buf); CHECK(!strcmp(buf, "PLAYED: Cmaj7 > Dm7 > Em7"), "trail (%s)", buf);
+    e->get_param(s5, "trail", buf, sizeof buf); CHECK(!strcmp(buf, "PLAYED: Em7 < Dm7 < Cmaj7"), "trail, newest first (%s)", buf);
     for (int k = 0; k < 4; k++)
         for (int i = 0; i < 8; i++) { send(e, s5, 0x90, 36 + i, 100); run(e, s5, 1); send(e, s5, 0x80, 36 + i, 0); run(e, s5, 1); }
     e->get_param(s5, "trail", buf, sizeof buf);
-    CHECK(strlen(buf) <= 47 && strstr(buf, "> Cmaj7") && buf[strlen(buf) - 1] == '7', "trail stays within the readout, newest last (%zu: %s)", strlen(buf), buf);
+    CHECK(strlen(buf) <= 47 && !strncmp(buf, "PLAYED: Cmaj7 < Bm7b5 < ", 24) && buf[strlen(buf) - 1] == '7', "trail stays within the readout, newest first (%zu: %s)", strlen(buf), buf);
     e->destroy(s5);
     e->destroy(s4);
 
@@ -427,9 +427,9 @@ static void test_perform(void) {
     void *s = e->create(NULL);
     e->set_param(s, "voice_lead", "0");
     e->get_param(s, "buttons_hint", buf, sizeof buf); CHECK(!strcmp(buf, "SET PLAY FROM TO BUTTONS TO USE THESE"), "hint off '%s'", buf);
-    e->set_param(s, "input", "2");
+    e->set_param(s, "input", "2"); e->set_param(s, "extension", "0");   /* AUTO plays the EXTENSION: triads here */
     e->get_param(s, "input", buf, sizeof buf); CHECK(!strcmp(buf, "2"), "input 2 = buttons (%s)", buf);
-    e->get_param(s, "buttons_hint", buf, sizeof buf); CHECK(!strncmp(buf, "PADS 1-8", 8) && strlen(buf) < 48, "hint on '%s'", buf);
+    e->get_param(s, "buttons_hint", buf, sizeof buf); CHECK(!strcmp(buf, "1-4 ADD 6 m7 M7 9, 5-8 DIM m MAJ SUS4, 9+ ROOTS") && strlen(buf) < 48, "hint on '%s'", buf);
     e->get_param(s, "output", buf, sizeof buf); CHECK(!strcmp(buf, "PREVIEW SYNTH + MIDI OUT CH 2"), "output '%s'", buf);
     e->set_param(s, "sound", "0");
     e->get_param(s, "output", buf, sizeof buf); CHECK(!strcmp(buf, "MIDI OUT CH 2 ONLY (PREVIEW SYNTH OFF)"), "output, synth off '%s'", buf);
@@ -616,14 +616,14 @@ static void test_perform(void) {
     e->set_param(s, "perform", "0");
 
     /* echo clash: output on the keys' channel and a chord holding the key's own note */
-    e->set_param(s, "input", "1"); e->set_param(s, "channel", "1"); e->set_param(s, "octave", "3");
+    e->set_param(s, "input", "1"); e->set_param(s, "channel", "1"); e->set_param(s, "octave", "3"); e->set_param(s, "extension", "1");
     send(e, s, 0x90, 60, 100); run(e, s, 1);   /* Cmaj7 C4 E4 G4 B4: C4 is the key */
     send(e, s, 0x90, 60, 100); run(e, s, 1);   /* MPC sends it straight back */
-    e->get_param(s, "status", buf, sizeof buf); CHECK(strstr(buf, "SAME CH") != NULL && strlen(buf) < 24, "echo clash warned '%s'", buf);
+    e->get_param(s, "status", buf, sizeof buf); CHECK(!strcmp(buf, "MIDI CH = KEYS: CHANGE"), "echo clash warned '%s'", buf);
     e->get_param(s, "output", buf, sizeof buf); CHECK(strstr(buf, "KEYS' CHANNEL") != NULL && strlen(buf) < 48, "output warns too '%s'", buf);
     send(e, s, 0x80, 60, 0); run(e, s, 1);
     e->set_param(s, "channel", "2");
-    e->get_param(s, "status", buf, sizeof buf); CHECK(!strcmp(buf, "MIDI OUT: TEST"), "another channel clears it '%s'", buf);
+    e->get_param(s, "status", buf, sizeof buf); CHECK(!strcmp(buf, "MIDI OUT: PORT ON IN MPC"), "another channel clears it, and the echoes say the port is on '%s'", buf);
     /* what the device really does: the merged note's echo never comes back at all, only the other notes' do
      * (and the key's note-off is lost). The missing echo is the tell, once the others are in. */
     e->set_param(s, "channel", "1");
@@ -698,7 +698,7 @@ static void test_routing(void) {
     send(e, s, 0x80, 41, 0); run(e, s, 1);
     send(e, s, 0x80, 44, 0); run(e, s, 30);
     CHECK(ons() == 3 && offs() == 3, "roll-off release: no extra chord (%d on, %d off)", ons(), offs());
-    e->get_param(s, "trail", buf, sizeof buf); CHECK(!strcmp(buf, "PLAYED: Cm > E > Cm"), "no plain C in the trail (%s)", buf);
+    e->get_param(s, "trail", buf, sizeof buf); CHECK(!strcmp(buf, "PLAYED: Cm < E < Cm"), "no plain C in the trail (%s)", buf);
     /* but a button let go while the root stays down re-chords it after the wait */
     ev_n = 0;
     send(e, s, 0x90, 41, 100); send(e, s, 0x90, 44, 100); run(e, s, 1);
@@ -825,7 +825,7 @@ static int bal_bad(void) {
 static void test_rechord(void) {
     const mpc_engine_t *e = mpc_engine();
     void *s = e->create(NULL);
-    e->set_param(s, "voice_lead", "0"); e->set_param(s, "input", "2");
+    e->set_param(s, "voice_lead", "0"); e->set_param(s, "input", "2"); e->set_param(s, "extension", "0");   /* AUTO: triads */
     run(e, s, 200);
 
     /* a button that changes nothing sends nothing: C held, MAJ pressed (C is major already), let go */
@@ -1150,7 +1150,7 @@ static void test_clock(void) {
 
 /* What the device did (2026-10-06, Key 37): with MPC busy, our port's echoes came back later than the echo
  * window. A late echo of a quick key tap then played as a key: more chords, more echoes, and the keys' channel
- * taken for the echoes' own (status "SAME CH AS KEYS"). Late echoes must play nothing, however late. */
+ * taken for the echoes' own (status "MIDI CH = KEYS: CHANGE"). Late echoes must play nothing, however late. */
 static void test_late_echo(void) {
     const mpc_engine_t *e = mpc_engine();
     char buf[256];
@@ -1173,7 +1173,7 @@ static void test_late_echo(void) {
         CHECK(ev_n == n, "late echo round %d plays nothing (%d events, want %d)", round, ev_n, n);
     }
     CHECK(sent_on >= 3, "a tap plays a chord (%d)", sent_on);
-    e->get_param(s, "status", buf, sizeof buf); CHECK(strstr(buf, "SAME CH") == NULL, "no clash from late echoes '%s'", buf);
+    e->get_param(s, "status", buf, sizeof buf); CHECK(strstr(buf, "KEYS: CHANGE") == NULL, "no clash from late echoes '%s'", buf);
     /* the keys still work afterwards, on their own channel */
     ev_n = 0;
     send(e, s, 0x90, 65, 100); run(e, s, 1);
@@ -1212,6 +1212,173 @@ static void test_synth_load(void) {
     e->destroy(s);
 }
 
+/* every readout the skin shows fits the wrapper's PARAM_TEXT_MAX 48 (47 characters and the NUL) */
+static void check_readouts(const mpc_engine_t *e, void *s, const char *when) {
+    static const char *const KEYS[] = {"chord", "output", "status", "trail", "buttons_hint", "set_name", "split_name",
+                                       "bass_ch_name", "edit_name", "edit_root_name", "edit_qual_name", "slot_1", "slot_2",
+                                       "slot_3", "slot_4", "slot_5", "slot_6", "slot_7", "slot_8"};
+    char buf[256];
+    for (unsigned k = 0; k < sizeof KEYS / sizeof KEYS[0]; k++) {
+        int n = e->get_param(s, KEYS[k], buf, sizeof buf);
+        CHECK(n > 0 && strlen(buf) <= 47, "%s: %s is %zu characters '%s'", when, KEYS[k], strlen(buf), buf);
+    }
+}
+
+static int slots_lit(const mpc_engine_t *e, void *s) {
+    char key[32], buf[16];
+    int lit = 0;
+    for (int i = 1; i <= 8; i++) { snprintf(key, sizeof key, "slot_%d_on", i); e->get_param(s, key, buf, sizeof buf); lit += atoi(buf); }
+    return lit;
+}
+
+/* the screen: readout lengths, the PLAYED trail, tile taps, BUTTONS tiles and AUTO, clash and port lines, ignored
+ * notes, last_src in the state */
+static void test_screen(void) {
+    const mpc_engine_t *e = mpc_engine();
+    char buf[2048], b2[256];
+    void *s = e->create(NULL);
+    run(e, s, 200);   /* past the quiet time */
+    check_readouts(e, s, "idle");
+    /* every chord of every scale and extension, every set, with the bass note: the chord line fits */
+    e->set_param(s, "bass", "1");
+    for (int sc = 0; sc < NUM_SCALES; sc++)
+        for (int x = 0; x < NUM_EXTS; x++) {
+            snprintf(b2, sizeof b2, "%d", sc); e->set_param(s, "scale", b2);
+            snprintf(b2, sizeof b2, "%d", x); e->set_param(s, "extension", b2);
+            e->set_param(s, "key", sc % 2 ? "6" : "8");
+            for (int p = 0; p < 16; p++) {
+                send(e, s, 0x90, 36 + p, 100); run(e, s, 1); send(e, s, 0x80, 36 + p, 0); run(e, s, 1);
+                check_readouts(e, s, "scales");
+            }
+        }
+    e->set_param(s, "source", "1");
+    for (int set = 0; set < NUM_CHORD_SETS; set++) {
+        snprintf(b2, sizeof b2, "%d", set); e->set_param(s, "set", b2);
+        for (int p = 0; p < 8; p++) { send(e, s, 0x90, 36 + p, 100); run(e, s, 1); send(e, s, 0x80, 36 + p, 0); run(e, s, 1); }
+        check_readouts(e, s, "sets");
+        e->set_param(s, "source", "2"); e->set_param(s, "copy", "1");
+        check_readouts(e, s, "copied");
+        e->set_param(s, "source", "1");
+    }
+    e->set_param(s, "input", "2"); check_readouts(e, s, "buttons");
+    e->set_param(s, "pad_buttons", "0"); check_readouts(e, s, "buttons, no pad buttons");
+    e->set_param(s, "sound", "0"); check_readouts(e, s, "synth off");
+    e->set_param(s, "channel", "16"); e->set_param(s, "bass_ch", "16"); check_readouts(e, s, "ch 16");
+    e->destroy(s);
+
+    /* a tile tap plays whatever value the toggle sends: a lit tile's toggle is at 1 and a tap sends 0 */
+    s = e->create(NULL);
+    run(e, s, 200);
+    ev_n = 0;
+    e->set_param(s, "slot_1", "1"); run(e, s, 1);
+    CHECK(ons() == 4 && slots_lit(e, s) == 1, "tile tap (1) plays (%d on)", ons());
+    run(e, s, 50);   /* 150 ms: still lit */
+    e->set_param(s, "slot_1", "0"); run(e, s, 1);
+    CHECK(ons() == 8, "a tap on the lit tile (0) plays again (%d on)", ons());
+    run(e, s, 300);
+    CHECK(offs() == ons(), "tile taps end (%d off, %d on)", offs(), ons());
+    /* a host writing tile values right after a state load (quiet time) plays nothing */
+    e->get_param(s, "state", buf, sizeof buf);
+    ev_n = 0;
+    e->set_param(s, "state", buf);
+    e->set_param(s, "slot_2", "0"); e->set_param(s, "slot_3", "1"); run(e, s, 1);
+    CHECK(ons() == 0, "tile values during the quiet time play nothing (%d)", ons());
+
+    /* an ignored note says why; a pad note plays and the line goes back to the chord */
+    run(e, s, 200);
+    ev_n = 0;
+    send(e, s, 0x90, 72, 100); run(e, s, 1);
+    e->get_param(s, "chord", b2, sizeof b2);
+    CHECK(ev_n == 0 && !strcmp(b2, "NOTE 72 IS NOT A PAD 36-51: SET PAD 1 NOTE"), "ignored note said (%d events) '%s'", ev_n, b2);
+    send(e, s, 0x80, 72, 0); run(e, s, 1);
+    CHECK(ev_n == 0, "its note-off sends nothing (%d)", ev_n);
+    e->set_param(s, "pad_base", "120");
+    send(e, s, 0x90, 127 - 7, 100); send(e, s, 0x90, 20, 100); run(e, s, 1);
+    e->get_param(s, "chord", b2, sizeof b2);
+    CHECK(!strcmp(b2, "NOTE 20 IS NOT A PAD 120-135: SET PAD 1 NOTE"), "ignored note, high base '%s'", b2);
+    send(e, s, 0x80, 120, 0); send(e, s, 0x80, 20, 0); run(e, s, 1);
+    e->set_param(s, "pad_base", "36"); run(e, s, 1);
+    /* SPLIT POINT (a SETUP Q-Link) ends nothing unless the split is in use */
+    ev_n = 0;
+    send(e, s, 0x90, 36, 100); run(e, s, 1);
+    e->set_param(s, "split_note", "61"); run(e, s, 1);
+    CHECK(offs() == 0 && sounding() == 4, "split point turned with no split: the pad still sounds (%d off)", offs());
+    send(e, s, 0x80, 36, 0); run(e, s, 1);
+    CHECK(sounding() == 0, "and its release ends it (%d)", sounding());
+    e->destroy(s);
+
+    /* BUTTONS: no tile lights (the tiles show CHORDS FROM); AUTO plays the EXTENSION unless an extension is added */
+    s = e->create(NULL);
+    run(e, s, 200);
+    e->set_param(s, "voice_lead", "0"); e->set_param(s, "input", "2"); e->set_param(s, "source", "1"); e->set_param(s, "set", "3");
+    run(e, s, 1);
+    ev_n = 0;
+    send(e, s, 0x90, 45, 100); run(e, s, 1);   /* root pad ii */
+    e->get_param(s, "chord", b2, sizeof b2);
+    CHECK(!strncmp(b2, "Dm7  ", 5) && ons() == 4, "AUTO at EXTENSION 7TH: Dm7 '%s' (%d on)", b2, ons());
+    CHECK(slots_lit(e, s) == 0, "a root pad lights no tile (%d)", slots_lit(e, s));
+    send(e, s, 0x80, 45, 0); run(e, s, 1);
+    e->set_param(s, "extension", "0"); run(e, s, 1);
+    ev_n = 0;
+    send(e, s, 0x90, 60, 100); run(e, s, 1);   /* a key: its own root */
+    e->get_param(s, "chord", b2, sizeof b2);
+    CHECK(!strncmp(b2, "C  ", 3) && ons() == 3 && slots_lit(e, s) == 0, "AUTO at TRIAD: C '%s' (%d on)", b2, ons());
+    send(e, s, 0x80, 60, 0); run(e, s, 1);
+    e->set_param(s, "extension", "2"); run(e, s, 1);
+    ev_n = 0;
+    send(e, s, 0x90, 37, 100); send(e, s, 0x90, 44, 100); run(e, s, 1);   /* ADD m7 held, root pad I */
+    e->get_param(s, "chord", b2, sizeof b2);
+    CHECK(!strncmp(b2, "C7  ", 4), "an added extension wins over EXTENSION: C7 '%s'", b2);
+    send(e, s, 0x80, 44, 0); send(e, s, 0x80, 37, 0); run(e, s, 20);
+    /* EXTENSION turned while a root is held re-chords it */
+    e->set_param(s, "extension", "0"); run(e, s, 1);
+    ev_n = 0;
+    send(e, s, 0x90, 44, 100); run(e, s, 1);
+    e->set_param(s, "extension", "1"); run(e, s, 1);
+    CHECK(ons() == 4 && offs() == 0 && sounding() == 4, "EXTENSION 7TH while held adds the 7th only (%d on, %d off)", ons(), offs());
+    send(e, s, 0x80, 44, 0); run(e, s, 1);
+    e->destroy(s);
+
+    /* the clash names the channel that clashed: BASS CH on the keys' channel */
+    s = e->create(NULL);
+    run(e, s, 200);
+    e->set_param(s, "bass", "1"); e->set_param(s, "bass_ch", "1");
+    send(e, s, 0x90, 36, 100); run(e, s, 1);   /* pad 1 on ch 1: the bass C2 = 36 goes out on ch 1 */
+    e->get_param(s, "bass_ch_name", b2, sizeof b2); CHECK(!strcmp(b2, "1 = KEYS' CH"), "bass channel warns '%s'", b2);
+    send(e, s, 0x90, 36, 100); run(e, s, 1);   /* its echo */
+    e->get_param(s, "output", b2, sizeof b2); CHECK(!strcmp(b2, "BASS CH 1 IS THE KEYS' CHANNEL: CHANGE IT"), "bass clash '%s'", b2);
+    e->get_param(s, "status", b2, sizeof b2); CHECK(!strcmp(b2, "BASS CH = KEYS: CHANGE"), "bass clash status '%s'", b2);
+    check_readouts(e, s, "bass clash");
+    e->set_param(s, "bass_ch", "3");
+    e->get_param(s, "output", b2, sizeof b2); CHECK(!strcmp(b2, "PREVIEW SYNTH + MIDI OUT CH 2 (PORT ON)"), "BASS CH change clears it, port on '%s'", b2);
+    e->get_param(s, "bass_ch_name", b2, sizeof b2); CHECK(!strcmp(b2, "3"), "bass channel '%s'", b2);
+    e->set_param(s, "sound", "0");
+    e->get_param(s, "output", b2, sizeof b2); CHECK(!strcmp(b2, "MIDI OUT CH 2, PORT ON (PREVIEW SYNTH OFF)"), "port on, synth off '%s'", b2);
+    send(e, s, 0x80, 36, 0); run(e, s, 1);
+    e->set_param(s, "panic", "1"); run(e, s, 1);
+    e->get_param(s, "output", b2, sizeof b2); CHECK(!strcmp(b2, "MIDI OUT CH 2 ONLY (PREVIEW SYNTH OFF)"), "all notes off forgets the echoes '%s'", b2);
+    e->destroy(s);
+
+    /* COPY after a reload takes the chords last shown (last_src is in the state) */
+    s = e->create(NULL);
+    e->set_param(s, "source", "1"); e->set_param(s, "set", "5"); e->get_param(s, "slot_1", b2, sizeof b2);
+    e->set_param(s, "source", "2");
+    e->get_param(s, "state", buf, sizeof buf);
+    CHECK(strstr(buf, "last_src=1;") != NULL && strlen(buf) < 1500, "state has last_src (%zu bytes)", strlen(buf));
+    void *s2 = e->create(NULL);
+    e->set_param(s2, "state", buf);
+    e->set_param(s2, "copy", "1");
+    char got[64];
+    e->get_param(s2, "slot_1", got, sizeof got);
+    CHECK(!strncmp(got, b2, strlen(b2)), "COPY after a reload takes set 5 ('%s', want '%s')", got, b2);
+    e->get_param(s2, "chord", got, sizeof got); CHECK(!strncmp(got, "COPIED: ", 8) && strstr(got, "Minor") == NULL && strstr(got, "Major") == NULL, "copied the set '%s'", got);
+    void *s3 = e->create(NULL);
+    e->set_param(s3, "state", "key=0;source=2;");   /* an old project: no last_src, COPY takes the scale */
+    e->set_param(s3, "copy", "1");
+    e->get_param(s3, "chord", got, sizeof got); CHECK(!strcmp(got, "COPIED: C Major"), "old state copies the scale '%s'", got);
+    e->destroy(s); e->destroy(s2); e->destroy(s3);
+}
+
 int main(void) {
 #ifdef HAVE_ALSA
     CHECK(sizeof(snd_seq_event_t) == 28, "snd_seq_event_t is %zu bytes", sizeof(snd_seq_event_t));
@@ -1227,6 +1394,7 @@ int main(void) {
     test_rechord();
     test_clock();
     test_late_echo();
+    test_screen();
     test_synth_load();
     printf("%s\n", fails ? "FAILED" : "PASSED");
     return fails ? 1 : 0;

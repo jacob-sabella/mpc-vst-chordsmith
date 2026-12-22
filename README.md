@@ -29,17 +29,23 @@ from a script: [docs/chordsmith.mp4](docs/chordsmith.mp4) (two minutes, with cap
   transposed to the key. CHORDS FROM = **CUSTOM** is a chord builder: eight chords of your own, one per pad
   (and per white key with PLAY FROM = KEYS), saved with the project. Tap a tile (or step EDIT) to pick the
   pad, then step ROOT and CHORD (43 qualities, from a major triad to m11 and 13); **COPY** takes the chords
-  SCALE or SET last showed, as a starting point to change a chord or two. The tiles sit like the pad bank
+  SCALE or SET last showed (remembered with the project), as a starting point to change a chord or two. The tiles sit like the pad bank
   (pads 1-4 along the bottom, 5-8 above), numbered, or lettered C-B on the keys; a chord's tile lights while
-  it sounds, whether a pad, a key or a tap played it. Under them, the PLAYED line lists the last chords in
-  order and the bottom line names what just played, note by note.
+  it sounds, whether a pad, a key or a tap played it, and tapping a lit tile plays it again. Under them, the
+  PLAYED line lists the last chords, newest first, and the bottom line names what just played, note by
+  note. A note that isn't a pad (PLAY FROM = PADS) plays nothing and the bottom line says so: `NOTE 72 IS
+  NOT A PAD 36-51: SET PAD 1 NOTE`. Once Chordsmith's own notes come back into its track, the output line
+  adds `PORT ON`: MPC has the port enabled.
 - **VOICE**: close, drop 2, drop 3 or spread voicings, inversions, octave, a bass note, and **voice
   leading** (each chord takes the inversion nearest the last one). Strum (0-100 ms between notes, up or
   down) and played or fixed velocity.
 - **BUTTONS**: with PLAY FROM = BUTTONS, build each chord from a root and buttons, the way a chord keyboard
   works: hold a chord type (DIM, MIN, MAJ, SUS4) and any extensions (6, m7, maj7, 9) and play a root. With no
   type held the screen's CHORD TYPE applies; AUTO is the chord KEY/SCALE gives that root, so plain roots
-  play in key. The screen's ADD switches add to whatever is held. Changing buttons, CHORD TYPE or an ADD
+  play in key, at the PLAY tab's EXTENSION (triad, 7th, 9th, sus2, sus4) unless an extension is held or
+  switched on, which then adds to the triad. The screen's ADD switches add to whatever is held. The chord
+  tiles don't light in this mode, since they show CHORDS FROM, not the root pads' chords. The hint line
+  maps the pads: `1-4 ADD 6 m7 M7 9, 5-8 DIM m MAJ SUS4, 9+ ROOTS`. Changing buttons, CHORD TYPE or an ADD
   switch while you hold a root re-chords it, sending only the notes that change, and an arp or pattern
   carries on in time (a latched chord stays as it was). Combinations add up: MAJ + 9 is maj9, MIN + 6 + 9 is m6/9, a 9 alone brings the key's 7th
   with it. With **PAD BUTTONS** on, pads 1-4 are the extensions, pads 5-8 the chord types and pads 9-16 the
@@ -55,12 +61,15 @@ from a script: [docs/chordsmith.mp4](docs/chordsmith.mp4) (two minutes, with cap
   chord takes it over in the same rhythm. Stopping MPC ends a latched arp, harp or pattern (a latched
   CHORD or SLOP chord keeps sounding). PERFORM itself applies from the next chord played. The **VOICING** dial walks the chord through its inversions: each
   step up moves the lowest note up an octave, each step down the top note down, and a bass note stays put.
-  BASS CHANNEL sends the bass note on its own MIDI channel, for a separate bass sound.
+  BASS CHANNEL sends the bass note on its own MIDI channel, for a separate bass sound. Keep it off the
+  channel your keys use: the stepper shows `= KEYS' CH` if it is on it (the same echo trap as MIDI CHANNEL,
+  below).
 - **SETUP**: PAD 1 NOTE (pads 1-8 play the chords from it, pads 9-16 the same chords an octave up), the
   MIDI channel (2 by default; see below), ALL NOTES OFF, the port status, and the **preview synth** level:
   with PREVIEW SYNTH on (the default) Chordsmith plays its chords itself on a simple electric-piano-ish
   synth, so you can try it without routing anything. Turn it off once the MIDI port drives a real
-  instrument. PLAY FROM = KEYS plays chords from the MPC's keybed (MPC Key 37/61) or any MIDI keyboard on
+  instrument. The SETUP Q-Links are the preview synth, its level, KEY MAP and SPLIT POINT; PAD 1 NOTE and
+  the MIDI channel are only on their steppers, so a brushed knob can't move them. PLAY FROM = KEYS plays chords from the MPC's keybed (MPC Key 37/61) or any MIDI keyboard on
   the track; MPCs without keys just leave it on PADS. Two key maps:
   - **WHITE KEYS**: C-B play chords 1-7 of whatever is loaded (scale or set), in any octave.
     Each black key plays the chord to its left with more colour: a triad gets its 7th, a 7th chord its
@@ -86,7 +95,8 @@ MPC enables new MIDI ports for track input by default, so Chordsmith's own notes
 track. It ignores them, but MPC merges an echoed note with a key you're holding on the same note and
 channel, and then that key's release never arrives and its chord hangs. That's why Chordsmith sends on
 channel 2 by default (your keys play on channel 1). If you set the MIDI channel to the one your keys use, the
-output line on PLAY says `MIDI CH 1 IS THE KEYS' CHANNEL: CHANGE IT` when that happens.
+output line on PLAY says `MIDI CH 1 IS THE KEYS' CHANNEL: CHANGE IT` when that happens (`BASS CH 1 …` when
+it is the bass channel that clashes). Changing either channel clears it.
 
 PAD 1 NOTE has to match the notes your pads send. MPC's pad modes (a scale layout, for example) send other
 notes, so set the track's pads to plain chromatic notes from PAD 1 NOTE (36 = C1 by default) for PADS and
