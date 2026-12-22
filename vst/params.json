@@ -65,7 +65,8 @@
         "7th",
         "9th",
         "Sus2",
-        "Sus4"
+        "Sus4",
+        "Power"
       ],
       "default": 1,
       "qlink_ticks": 6
@@ -391,7 +392,8 @@
         "Dim",
         "Min",
         "Maj",
-        "Sus4"
+        "Sus4",
+        "Power"
       ],
       "default": 0,
       "qlink_ticks": 6
@@ -607,7 +609,7 @@
       "key": "edit_qual",
       "name": "Chord",
       "min": 0,
-      "max": 42,
+      "max": 43,
       "default": 0,
       "display": "int"
     },
@@ -674,6 +676,12 @@
       ],
       "default": 1,
       "qlink_ticks": 6
+    },
+    {
+      "key": "pad_base_note",
+      "name": "Pad 1 Note Name",
+      "display": "string",
+      "type": "readout"
     }
   ]
 }

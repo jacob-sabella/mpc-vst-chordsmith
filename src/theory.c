@@ -33,6 +33,8 @@ static const quality_t QUALITIES[] = {
     {"m6/9", 5, {0, 3, 7, 9, 14}}, {"6sus4", 4, {0, 5, 7, 9}}, {"maj7sus4", 4, {0, 5, 7, 11}},
     {"maj9sus4", 5, {0, 5, 7, 11, 14}}, {"sus4add9", 4, {0, 5, 7, 14}}, {"dimMaj7", 4, {0, 3, 6, 11}},
     {"7/6", 5, {0, 4, 7, 9, 10}}, {"m7/6", 5, {0, 3, 7, 9, 10}},
+    /* the power chord: root, 5th and the root an octave up */
+    {"5", 3, {0, 7, 12}},
 };
 #define NUM_QUALITIES ((int)(sizeof QUALITIES / sizeof QUALITIES[0]))
 
@@ -154,10 +156,10 @@ void diatonic_chord(int key, int scale, int degree, int ext, chord_t *out) {
     memset(out, 0, sizeof *out);
     out->root = (key + base) % 12;
     out->spell = spell_step(key, key_uses_flats(key, scale), degree, out->root);
-    if (ext == EXT_SUS2 || ext == EXT_SUS4) {   /* on the root: the scale's own 2nd/4th/5th may not make a sus */
+    if (ext == EXT_SUS2 || ext == EXT_SUS4 || ext == EXT_POWER) {   /* on the root: the scale's own 2nd/4th/5th may not make a sus */
         out->n = 3;
-        out->iv[1] = ext == EXT_SUS2 ? 2 : 5;
-        out->iv[2] = 7;
+        out->iv[1] = ext == EXT_SUS2 ? 2 : ext == EXT_SUS4 ? 5 : 7;
+        out->iv[2] = ext == EXT_POWER ? 12 : 7;
     } else {
         out->n = STACK_N[ext];
         for (int i = 0; i < out->n; i++) {
@@ -215,8 +217,8 @@ int key_chord(int key, int scale, int pc, int ext, chord_t *out, int *flats) {
     }
     if (!have) {
         int neapolitan = ((pc - key) % 12 + 12) % 12 == 1;
-        static const char *const NEAP[NUM_EXTS] = {"", "maj7", "maj9", "sus2", "sus4"};
-        static const char *const DIM[NUM_EXTS] = {"dim", "dim7", "dim7b9", "sus2", "sus4"};
+        static const char *const NEAP[NUM_EXTS] = {"", "maj7", "maj9", "sus2", "sus4", "5"};
+        static const char *const DIM[NUM_EXTS] = {"dim", "dim7", "dim7b9", "sus2", "sus4", "5"};
         chord_from_quality(pc, quality_index(neapolitan ? NEAP[ext < 0 || ext >= NUM_EXTS ? 0 : ext]
                                                         : DIM[ext < 0 || ext >= NUM_EXTS ? 0 : ext]), out);
         out->spell = root_spelling(key, scale, pc);
@@ -238,9 +240,11 @@ static const quality_t *with_tone(const chord_t *c, int t) {
     return match_quality(n, iv);
 }
 
+int is_power(const chord_t *c) { return c && c->n == 3 && c->iv[0] == 0 && c->iv[1] == 7 && c->iv[2] == 12; }
+
 void vary_chord(const chord_t *c, int key, int scale, chord_t *out) {
     *out = *c;
-    if (c->n < 3 || c->iv[0] != 0) return;
+    if (c->n < 3 || c->iv[0] != 0 || is_power(c)) return;   /* a power chord has no 3rd to colour: it stays */
     const quality_t *q = NULL;
     int has7 = 0, has9 = 0, altered = 0;
     for (int i = 1; i < c->n; i++) {
@@ -407,9 +411,10 @@ void voice_chord(const chord_t *c, const voice_opts_t *o, const voicing_t *prev,
     memset(out, 0, sizeof *out);
     if (!c || c->n <= 0) return;
     int oct = o->octave < -2 ? -2 : o->octave > 2 ? 2 : o->octave;
-    int root_midi = 48 + c->root + 12 * oct;
+    int root_midi = 48 + c->root + 12 * oct, power = is_power(c);
+    int voicing = power ? VOICE_CLOSE : o->voicing, n_inv = power ? 1 : c->n;   /* a power chord keeps its shape */
     voicing_t best;
-    shape(c, o->voicing, o->inversion < 0 ? 0 : o->inversion, root_midi, &best);
+    shape(c, voicing, power || o->inversion < 0 ? 0 : o->inversion, root_midi, &best);
     if (o->voice_lead && !o->bass) root_down(c, &best);   /* the first chord too: the root stays the bass */
     if (o->voice_lead && prev && prev->n > 0) {
         /* the chord stays near the octave setting's register, so leading can't walk off the keyboard */
@@ -418,10 +423,10 @@ void voice_chord(const chord_t *c, const voice_opts_t *o, const voicing_t *prev,
          * bottom (root_down), where it moves to the nearest root under the rest */
         voicing_t prev_upper;
         upper_of(prev, &prev_upper);
-        for (int inv = 0; inv < c->n; inv++)
+        for (int inv = 0; inv < n_inv; inv++)
             for (int sh = -12; sh <= 12; sh += 12) {
                 voicing_t v, u;
-                shape(c, o->voicing, inv, root_midi + sh, &v);
+                shape(c, voicing, inv, root_midi + sh, &v);
                 if (o->bass) {
                     int cost = 2 * distance(&v, &prev_upper) + abs(center(&v) - target);
                     if (cost < best_cost) { best_cost = cost; best = v; }
@@ -432,7 +437,7 @@ void voice_chord(const chord_t *c, const voice_opts_t *o, const voicing_t *prev,
                 int cost = 2 * distance(&u, &prev_upper) + abs(center(&u) - target);
                 /* the root right under the rest, or an octave lower where that is nearer the last root (a bass line
                  * moves by step or a 4th/5th rather than a 6th) and no wider than a 10th under the next note; kept
-                 * in E2..B3 around the OCTAVE setting, so a walking bass can't sink or climb out of register */
+                 * in E1..B2 (MPC numbering) around the OCTAVE setting, so a walking bass can't sink or climb out of register */
                 for (int low = 0; low < 2; low++) {
                     if (low && (v.n < 2 || v.note[0] < 12 || v.note[1] - (v.note[0] - 12) > 16)) break;
                     if (low) v.note[0] -= 12;
@@ -457,8 +462,8 @@ void voice_chord(const chord_t *c, const voice_opts_t *o, const voicing_t *prev,
 }
 
 /* ---- button chords ---- */
-static const char *const BTYPE_NAME[NUM_BTYPES] = {"", "dim", "m", "", "sus4"};
-static const int BTYPE_IV[NUM_BTYPES][3] = {{0, 4, 7}, {0, 3, 6}, {0, 3, 7}, {0, 4, 7}, {0, 5, 7}};
+static const char *const BTYPE_NAME[NUM_BTYPES] = {"", "dim", "m", "", "sus4", "5"};
+static const int BTYPE_IV[NUM_BTYPES][3] = {{0, 4, 7}, {0, 3, 6}, {0, 3, 7}, {0, 4, 7}, {0, 5, 7}, {0, 7, 12}};
 
 int button_chord(int key, int scale, int pc, int type, int ext, chord_t *out, char *qbuf, int qlen, int *flats) {
     chord_t tri, sev;
@@ -479,7 +484,7 @@ int button_chord(int key, int scale, int pc, int type, int ext, chord_t *out, ch
     }
     *flats = out->spell == SPELL_FLAT;
     int seventh = 0;
-    if (ext & BX_9 && !(ext & (BX_6 | BX_M7 | BX_MAJ7))) {   /* a 9 alone brings its 7th: the key's, else b7 */
+    if (ext & BX_9 && !(ext & (BX_6 | BX_M7 | BX_MAJ7)) && type != BT_POWER) {   /* a 9 alone brings its 7th: the key's, else b7 (a power chord's 9 stays a 5add9) */
         if (type == BT_AUTO) {
             key_chord(key, scale, pc, EXT_7TH, &sev, NULL);
             seventh = sev.n >= 4 ? sev.iv[3] : 10;

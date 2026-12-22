@@ -297,7 +297,7 @@ static void test_engine(void) {
     e->set_param(s, "voice_lead", "0");
     send(e, s, 0x90, 36, 90); run(e, s, 1);
     CHECK(ons() == 4 && ev[0][1] == 48 && ev[0][2] == 90 && ev[0][0] == 1, "pad 1 -> Cmaj7 (%d on)", ons());
-    e->get_param(s, "chord", buf, sizeof buf); CHECK(!strncmp(buf, "Cmaj7  C3 E3 G3 B3", 18), "chord text '%s'", buf);
+    e->get_param(s, "chord", buf, sizeof buf); CHECK(!strncmp(buf, "Cmaj7  C2 E2 G2 B2", 18), "chord text (MPC octaves: 48 = C2) '%s'", buf);
     e->get_param(s, "slot_1_on", buf, sizeof buf); CHECK(!strcmp(buf, "1"), "slot_1_on while held");
     send(e, s, 0x80, 36, 0); run(e, s, 1);
     CHECK(offs() == 4, "note off releases all 4 (%d)", offs());
@@ -370,7 +370,7 @@ static void test_engine(void) {
 
     /* split at C4: below plays chords, from C4 up passes single notes through */
     e->set_param(s, "split", "1");
-    e->get_param(s, "split_name", buf, sizeof buf); CHECK(!strcmp(buf, "C4"), "split_name %s", buf);
+    e->get_param(s, "split_name", buf, sizeof buf); CHECK(!strcmp(buf, "C3"), "split_name 60 = C3 (MPC) %s", buf);
     ev_n = 0;
     send(e, s, 0x90, 72, 90); run(e, s, 1);
     CHECK(ons() == 1 && ev[0][1] == 72 && ev[0][2] == 64, "split: C5 passes through at the fixed velocity (%d on)", ons());
@@ -452,7 +452,7 @@ static void test_engine(void) {
 
     /* CUSTOM chords: a chord builder per pad. Fresh, they are the C major 7ths; a tile tap picks the pad to
      * edit; ROOT and CHORD step it; COPY takes the chords SCALE or SET last showed. */
-    CHECK(quality_count() == 43, "43 chord qualities (params.json edit_qual max 42): %d", quality_count());
+    CHECK(quality_count() == 44, "44 chord qualities (params.json edit_qual max 43): %d", quality_count());
     void *s4 = e->create(NULL);
     e->set_param(s4, "source", "2");
     e->get_param(s4, "slot_1", buf, sizeof buf); CHECK(!strcmp(buf, "1  Cmaj7   < EDIT"), "custom starts as C major 7ths, pad 1 editing (%s)", buf);
@@ -1529,7 +1529,7 @@ static void test_theory_engine(void) {
     snprintf(v, sizeof v, "%d", quality_index("dim")); e->set_param(s, "edit_qual", v);
     e->set_param(s, "voice_lead", "0");
     e->set_param(s, "slot_1", "1"); run(e, s, 1); chord_text(e, s, buf);
-    CHECK(!strcmp(buf, "Cdim  C3 Eb3 Gb3"), "Cdim notes: %s", buf);
+    CHECK(!strcmp(buf, "Cdim  C2 Eb2 Gb2"), "Cdim notes: %s", buf);
     run(e, s, 100);
     /* COPY of SCALE at SUS2: every slot a sus2 on its degree, none skipped (E and B were "?" and left stale) */
     e->set_param(s, "input", "0"); e->set_param(s, "source", "0"); e->set_param(s, "extension", "3");
@@ -1584,7 +1584,7 @@ static void test_setup_traps(void) {
         voice_chord(&c, &o, &prev, &v);
         CHECK(v.n == c.n && v.note[0] % 12 == c.root, "voice-led %d: root %d lowest (%d), all %d notes", i, c.root, v.note[0], v.n);
         for (int k = 0; k < v.n; k++) CHECK(v.note[k] >= 30 && v.note[k] <= 90, "voice leading drifted: %d", v.note[k]);
-        CHECK(v.note[0] >= 40 && v.note[0] <= 59, "the root stays in E2..B3 (%d)", v.note[0]);
+        CHECK(v.note[0] >= 40 && v.note[0] <= 59, "the root stays in E1..B2 (%d)", v.note[0]);
         if (prev.n) CHECK(abs(v.note[0] - prev.note[0]) <= 9, "the root moves little (%d -> %d)", prev.note[0], v.note[0]);
         prev = v;
     }
@@ -1686,7 +1686,7 @@ static void test_setup_traps(void) {
     send(e, s, 0x90, 72, 100); run(e, s, 1);
     e->get_param(s, "pad_base", b2, sizeof b2);
     CHECK(ev_n == 0 && !strcmp(b2, "72"), "learn: note 72 sets PAD 1 NOTE (%s), plays nothing (%d)", b2, ev_n);
-    e->get_param(s, "chord", b2, sizeof b2); CHECK(!strcmp(b2, "PAD 1 NOTE = 72: PADS ARE 72-87"), "learn says '%s'", b2);
+    e->get_param(s, "chord", b2, sizeof b2); CHECK(!strcmp(b2, "PAD 1 NOTE = 72 C4: PADS ARE 72-87"), "learn says '%s'", b2);
     char key[64] = "";
     CHECK(mpc_engine_changed(s, key, sizeof key) == 1 && !strcmp(key, "pad_base"), "learn reported to the host (%s)", key);
     CHECK(mpc_engine_changed(s, key, sizeof key) == 0, "once");
@@ -1939,6 +1939,127 @@ static void test_output(void) {
     CHECK(voices_on(&sy, 1, 64) == 1 && voices_on(&sy, 1, 67) == 1, "a free voice before a release tail");
 }
 
+/* Batch H: the POWER chord (root, 5th, octave) and MPC octave numbering (36 = C1) in every note name */
+static int power_shape(const voicing_t *v, int root) {
+    return v->n == 3 && (v->note[0] % 12) == root && v->note[1] == v->note[0] + 7 && v->note[2] == v->note[0] + 12;
+}
+
+static void test_power_names(void) {
+    /* theory: a power chord on every degree, always a perfect 5th (B5 in C, not a b5) */
+    expect_row(0, SCALE_MAJOR, EXT_POWER, "C5 D5 E5 F5 G5 A5 B5");
+    expect_row(4, SCALE_MINOR, EXT_POWER, "E5 F#5 G5 A5 B5 C5 D5");
+    expect_row(4, SCALE_PHRYGIAN, EXT_POWER, "E5 F5 G5 A5 B5 C5 D5");
+    expect_keys(0, SCALE_MAJOR, EXT_POWER, "C5 Db5 D5 Eb5 E5 F5 F#5 G5 Ab5 A5 Bb5 B5");
+    chord_t c, v;
+    diatonic_chord(0, SCALE_MAJOR, 6, EXT_POWER, &c);
+    CHECK(c.n == 3 && c.iv[1] == 7 && c.iv[2] == 12 && is_power(&c), "B5 is B F# B");
+    expect_notes(&c, 0, "B F# B");
+    int qi = quality_index("5");
+    CHECK(qi == quality_count() - 1 && quality_of(&c) == qi, "'5' appended to the quality table (%d of %d)", qi, quality_count());
+    CHECK(quality_index("m7/6") == 42, "the older qualities keep their indices (captured chords are saved by index)");
+    vary_chord(&c, 0, SCALE_MAJOR, &v);
+    CHECK(is_power(&v) && v.root == c.root, "a power chord's black key stays a power chord");
+    vary_chord(&c, 0, -1, &v);
+    CHECK(is_power(&v), "a CUSTOM power chord's black key stays a power chord");
+    expect_button(0, BT_POWER, 0, "C5");
+    expect_button(4, BT_POWER, 0, "E5");
+    expect_button(0, BT_POWER, BX_M7, "C5(7)");
+    expect_button(0, BT_POWER, BX_9, "C5(9)");   /* a 9 alone brings no 7th to a power chord */
+    button_chord(0, SCALE_MAJOR, 0, BT_POWER, BX_9, &c, (char[32]){0}, 32, NULL);
+    CHECK(c.n == 4 && c.iv[1] == 7 && c.iv[2] == 12 && c.iv[3] == 14, "C5 + 9 = C G C D");
+
+    /* voicing: root, 5th, octave whatever VOICING and INVERSION say; BASS adds the root below; voice leading
+     * only picks the octave, the root stays at the bottom and in register */
+    chord_from_quality(0, qi, &c);
+    for (int vc = 0; vc < NUM_VOICINGS; vc++)
+        for (int inv = 0; inv < 4; inv++) {
+            voice_opts_t o = {vc, inv, 0, 0, 0};
+            voicing_t w;
+            voice_chord(&c, &o, NULL, &w);
+            CHECK(power_shape(&w, 0) && w.note[0] == 48, "C5 voicing %d inversion %d: %d notes from %d", vc, inv, w.n, w.note[0]);
+        }
+    {
+        voice_opts_t o = {VOICE_SPREAD, 2, 0, 1, 0};
+        voicing_t w;
+        voice_chord(&c, &o, NULL, &w);
+        CHECK(w.n == 4 && w.note[0] == 36 && w.note[1] == 48 && w.note[2] == 55 && w.note[3] == 60, "C5 with BASS: C1 C2 G2 C3");
+    }
+    {
+        voice_opts_t o = {VOICE_CLOSE, 0, 0, 0, 1};
+        voicing_t prev = {0}, w;
+        int ok = 1;
+        for (int i = 0; i < 48; i++) {
+            int r = (i * 5 + (i / 7) * 3) % 12;
+            chord_from_quality(r, qi, &c);
+            voice_chord(&c, &o, &prev, &w);
+            ok &= power_shape(&w, r) && w.note[0] >= 40 && w.note[0] <= 59;
+            prev = w;
+        }
+        CHECK(ok, "voice-led power chords keep root-5th-octave with the root in E1..B2");
+    }
+
+    /* the engine: EXTENSION = POWER on the pads, CHORD TYPE = POWER on BUTTONS, the dial, CUSTOM '5' */
+    const mpc_engine_t *e = mpc_engine();
+    char buf[256];
+    seq_out_set_sink(sink);
+    void *s = e->create(NULL);
+    run(e, s, 200);
+    e->set_param(s, "extension", "5");
+    e->get_param(s, "slot_1", buf, sizeof buf); CHECK(!strcmp(buf, "1  C5"), "POWER tile 1: %s", buf);
+    e->get_param(s, "slot_7", buf, sizeof buf); CHECK(!strcmp(buf, "7  B5"), "POWER tile 7: %s", buf);
+    ev_n = 0;
+    send(e, s, 0x90, 36, 100); run(e, s, 1); chord_text(e, s, buf);
+    CHECK(ons() == 3 && find_on(48) >= 0 && find_on(55) >= 0 && find_on(60) >= 0, "pad 1 -> C5 = 48 55 60 (%d on)", ons());
+    CHECK(!strcmp(buf, "C5  C2 G2 C3"), "C5 text in MPC octaves: '%s'", buf);
+    send(e, s, 0x80, 36, 0); run(e, s, 1);
+    /* the dial moving the root onto its octave plays that note once */
+    e->set_param(s, "voice_dial", "1");
+    ev_n = 0;
+    send(e, s, 0x90, 36, 100); run(e, s, 1);
+    CHECK(ons() == 2 && find_on(55) >= 0 && find_on(60) >= 0, "C5 dialled up one: G2 C3, no doubled note-on (%d on)", ons());
+    send(e, s, 0x80, 36, 0); run(e, s, 1);
+    CHECK(offs() == 2, "and both end (%d off)", offs());
+    e->set_param(s, "voice_dial", "0");
+    run(e, s, 20);
+    /* BUTTONS: CHORD TYPE = POWER, a key plays the power chord on its own root */
+    e->set_param(s, "input", "2"); e->set_param(s, "chord_type", "5");
+    run(e, s, 2);
+    ev_n = 0;
+    send(e, s, 0x90, 64, 100); run(e, s, 1); chord_text(e, s, buf);
+    CHECK(ons() == 3 && !strncmp(buf, "E5  E", 5), "CHORD TYPE POWER: key E -> E5 ('%s', %d on)", buf, ons());
+    /* a type pad held over it still wins (pad 6 = MIN), and letting it go goes back to POWER */
+    send(e, s, 0x90, 41, 100); run(e, s, 1); chord_text(e, s, buf);
+    CHECK(!strncmp(buf, "Em ", 3), "MIN pad over POWER: '%s'", buf);
+    send(e, s, 0x80, 41, 0); run(e, s, 20); chord_text(e, s, buf);
+    CHECK(!strncmp(buf, "E5 ", 3), "back to POWER after the pad: '%s'", buf);
+    send(e, s, 0x80, 64, 0); run(e, s, 20);
+    e->set_param(s, "chord_type", "0"); e->set_param(s, "input", "3");
+    run(e, s, 2);
+    /* CUSTOM: the '5' quality is on the CHORD stepper */
+    char q[16];
+    snprintf(q, sizeof q, "%d", qi);
+    e->set_param(s, "source", "2"); e->set_param(s, "edit", "0"); e->set_param(s, "edit_root", "4"); e->set_param(s, "edit_qual", q);
+    e->get_param(s, "edit_qual_name", buf, sizeof buf); CHECK(!strcmp(buf, "5"), "CUSTOM quality name: %s", buf);
+    e->get_param(s, "slot_1", buf, sizeof buf); CHECK(!strncmp(buf, "1  E5", 5), "CUSTOM E5 tile: %s", buf);
+
+    /* MPC octave numbering: pad 1 = 36 = C1, 60 = C3, 0 = C-2, spelled for the key */
+    e->set_param(s, "split_note", "36");
+    e->get_param(s, "split_name", buf, sizeof buf); CHECK(!strcmp(buf, "C1"), "split 36 = C1: %s", buf);
+    e->set_param(s, "split_note", "0");
+    e->get_param(s, "split_name", buf, sizeof buf); CHECK(!strcmp(buf, "C-2"), "split 0 = C-2: %s", buf);
+    e->set_param(s, "split_note", "127");
+    e->get_param(s, "split_name", buf, sizeof buf); CHECK(!strcmp(buf, "G8"), "split 127 = G8: %s", buf);
+    e->get_param(s, "pad_base_note", buf, sizeof buf); CHECK(!strcmp(buf, "36 C1"), "PAD 1 NOTE reads %s", buf);
+    e->set_param(s, "source", "0"); e->set_param(s, "key", "5");   /* F major: flats */
+    e->set_param(s, "split_note", "70");
+    e->get_param(s, "split_name", buf, sizeof buf); CHECK(!strcmp(buf, "Bb3"), "split 70 in F = Bb3: %s", buf);
+    e->set_param(s, "pad_base", "37");
+    e->get_param(s, "pad_base_note", buf, sizeof buf); CHECK(!strcmp(buf, "37 Db1"), "PAD 1 NOTE 37 in F: %s", buf);
+    char small[4];
+    CHECK(e->get_param(s, "pad_base_note", small, sizeof small) > 0 && strlen(small) < sizeof small, "a short buffer is cut, not overrun");
+    e->destroy(s);
+}
+
 int main(void) {
 #ifdef HAVE_ALSA
     CHECK(sizeof(snd_seq_event_t) == 28, "snd_seq_event_t is %zu bytes", sizeof(snd_seq_event_t));
@@ -1962,6 +2083,7 @@ int main(void) {
     test_synth_load();
     test_setup_traps();
     test_output();
+    test_power_names();
     printf("%s\n", fails ? "FAILED" : "PASSED");
     return fails ? 1 : 0;
 }

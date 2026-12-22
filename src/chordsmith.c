@@ -169,8 +169,6 @@ typedef struct {
     int learned;                 /* PAD 1 NOTE was set by a learn: tell the host (mpc_engine_changed) */
 } inst_t;
 
-static const char *const NAMES[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
-
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
 /* slot 8 in scale mode is the tonic an octave up (a full I..vii + I on the pads): the chord here is the tonic, and
@@ -193,6 +191,14 @@ static int source_mode(const inst_t *s) {
 }
 
 static int flats(const inst_t *s) { int m = source_mode(s); return key_uses_flats(s->p[P_KEY], m < 0 ? SCALE_MAJOR : m); }
+
+/* a note's octave as MPC numbers it: 36 = C1 (pad 1), 60 = C3, 0 = C-2 */
+static int mpc_octave(int note) { return note / 12 - 2; }
+
+/* "C1", "Eb3": a MIDI note named in MPC's octave numbering, spelled for the key */
+static int note_name(const inst_t *s, int note, char *buf, int len) {
+    return snprintf(buf, len, "%s%d", pc_name(note % 12, flats(s)), mpc_octave(note));
+}
 
 #define ECHO_FRAMES ((long)ECHO_MS * SR / 1000)
 #define LATE_FRAMES ((long)LATE_MS * SR / 1000)
@@ -342,7 +348,7 @@ static void set_text(inst_t *s, const chord_t *c, const voicing_t *v, int fl) {
     len = (int)strlen(t);
     for (int i = 0; i < v->n && len < (int)sizeof s->text[0] - 8; i++)
         len += snprintf(t + len, sizeof s->text[0] - len, "%s%s%d", i ? " " : "  ",
-                        chord_note_name(c, fl, v->note[i] % 12), v->note[i] / 12 - 1);
+                        chord_note_name(c, fl, v->note[i] % 12), mpc_octave(v->note[i]));
     atomic_store(&s->text_idx, w);
     /* the PLAYED line: the chord joins the trail unless it is the one there already (a re-chord, a repeat) */
     char nm[TRAIL_LEN];
@@ -377,6 +383,14 @@ static void sort_notes(int *n, int count) {
         for (int j = i; j > 0 && n[j] < n[j - 1]; j--) { int t = n[j]; n[j] = n[j - 1]; n[j - 1] = t; }
 }
 
+/* a note the dial moved onto one already there (a power chord's root onto its octave) is played once */
+static void dedup_notes(voicing_t *v) {
+    int n = 0;
+    for (int i = 0; i < v->n; i++)
+        if (!n || v->note[n - 1] != v->note[i]) v->note[n++] = v->note[i];
+    v->n = n;
+}
+
 /* VOICING dial: each step up moves the lowest chord note up an octave, each step down the highest down one,
  * so turning it walks the chord through its inversions (the bass note stays put) */
 static void dial(voicing_t *v, int steps, int bass) {
@@ -385,12 +399,14 @@ static void dial(voicing_t *v, int steps, int bass) {
         if (v->note[lo] + 12 > 127) break;
         v->note[lo] += 12;
         sort_notes(v->note + lo, v->n - lo);
+        dedup_notes(v);
     }
     for (; steps < 0; steps++) {
         int top = v->n - 1;
         if (v->note[top] - 12 < 0 || (lo && v->note[top] - 12 <= v->note[0])) break;
         v->note[top] -= 12;
         sort_notes(v->note + lo, v->n - lo);
+        dedup_notes(v);
     }
 }
 
@@ -651,7 +667,7 @@ static void play(inst_t *s, int id, int slot, int shift, int vel, long release_a
 
 /* A keyboard key (INPUT = KEYS). White Keys: C..B play slots 1..7 of whatever is loaded, a black key the
  * white key to its left with more colour. Scale Notes: every key plays the chord built on it in KEY/SCALE
- * (borrowed chords off the scale). Either way the octave follows the key played, C4 = as set. */
+ * (borrowed chords off the scale). Either way the octave follows the key played, C3 (60) = as set. */
 static void play_key(inst_t *s, int note, int vel) {
     static const int WHITE[12] = {0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6};
     static const int BLACK[12] = {0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0};
@@ -887,7 +903,9 @@ static void learn_pad(inst_t *s, int note) {
         s->learned = 1;
     }
     int w = 1 - atomic_load(&s->text_idx);
-    snprintf(s->text[w], sizeof s->text[0], "PAD 1 NOTE = %d: PADS ARE %d-%d", base, base, base + 2 * NUM_SLOTS - 1);
+    char nm[16];
+    note_name(s, base, nm, sizeof nm);
+    snprintf(s->text[w], sizeof s->text[0], "PAD 1 NOTE = %d %s: PADS ARE %d-%d", base, nm, base, base + 2 * NUM_SLOTS - 1);
     atomic_store(&s->text_idx, w);
 }
 
@@ -1145,8 +1163,11 @@ static int get_param(void *inst, const char *key, char *buf, int len) {
     }
     if (!strcmp(key, "chord")) return snprintf(buf, len, "%s", s->text[atomic_load(&s->text_idx)]) + 1;
     if (!strcmp(key, "split_name")) {
-            int n = s->p[P_SPLIT_NOTE];
-        return snprintf(buf, len, "%s%d", flats(s) ? pc_name(n % 12, 1) : NAMES[n % 12], n / 12 - 1) + 1;
+        return note_name(s, s->p[P_SPLIT_NOTE], buf, len) + 1;
+    }
+    if (!strcmp(key, "pad_base_note")) {   /* PAD 1 NOTE's stepper: "36 C1" */
+        int n = snprintf(buf, len, "%d ", s->p[P_PAD_BASE]);
+        return (n < len ? note_name(s, s->p[P_PAD_BASE], buf + n, len - n) + n : n) + 1;
     }
     if (!strcmp(key, "status")) {
         if (s->echo_clash) return snprintf(buf, len, "%s CH = KEYS: CHANGE", clash_is_bass(s) ? "BASS" : "MIDI") + 1;

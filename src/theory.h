@@ -8,7 +8,8 @@
 
 enum { SCALE_MAJOR, SCALE_MINOR, SCALE_HARM_MINOR, SCALE_MEL_MINOR, SCALE_DORIAN, SCALE_PHRYGIAN,
        SCALE_LYDIAN, SCALE_MIXOLYDIAN, SCALE_LOCRIAN, NUM_SCALES };
-enum { EXT_TRIAD, EXT_7TH, EXT_9TH, EXT_SUS2, EXT_SUS4, NUM_EXTS };
+/* append only (EXTENSION's options are saved by index); POWER = root, 5th, octave ("C5") */
+enum { EXT_TRIAD, EXT_7TH, EXT_9TH, EXT_SUS2, EXT_SUS4, EXT_POWER, NUM_EXTS };
 enum { VOICE_CLOSE, VOICE_DROP2, VOICE_DROP3, VOICE_SPREAD, NUM_VOICINGS };
 
 typedef struct {
@@ -33,7 +34,7 @@ extern const chord_set_t CHORD_SETS[];
 extern const int NUM_CHORD_SETS;
 
 /* Degree d (0..6) of a scale on key, stacked in thirds per ext; sus2/sus4 are built on the degree's root
- * (0 2 7 / 0 5 7) whatever the scale's 2nd, 4th and 5th are. */
+ * (0 2 7 / 0 5 7) whatever the scale's 2nd, 4th and 5th are, and so is a power chord (0 7 12: B5 in C, not a b5). */
 void diatonic_chord(int key, int scale, int degree, int ext, chord_t *out);
 /* Degree (0..6) of pitch class pc in key/scale, or -1 if it isn't in the scale. */
 int scale_degree(int key, int scale, int pc);
@@ -77,17 +78,21 @@ void chord_name(const chord_t *c, int flats, char *buf, int len);
  * A 9 with no 6 or 7 also adds the 7th (the key's for AUTO, maj7 for MAJ, else b7). qbuf (24+ bytes) holds the
  * name when the quality table has no such chord; *flats (may be NULL) how to spell it. Returns 1 when an AUTO
  * chord is diatonic. */
-enum { BT_AUTO, BT_DIM, BT_MIN, BT_MAJ, BT_SUS, NUM_BTYPES };
+/* append only (CHORD TYPE's options are saved by index); POWER has no pad button, it is set on screen */
+enum { BT_AUTO, BT_DIM, BT_MIN, BT_MAJ, BT_SUS, BT_POWER, NUM_BTYPES };
 enum { BX_6 = 1, BX_M7 = 2, BX_MAJ7 = 4, BX_9 = 8 };
 int button_chord(int key, int scale, int pc, int type, int ext, chord_t *out, char *qbuf, int qlen, int *flats);
 
 typedef struct {
     int voicing;     /* VOICE_* */
     int inversion;   /* 0..3, wraps by chord size */
-    int octave;      /* -2..+2 around C3..C4 */
+    int octave;      /* -2..+2 around C2..C3 (MPC numbering: 36 = C1, 60 = C3) */
     int bass;        /* add the root an octave below the chord */
     int voice_lead;  /* pick the inversion/octave nearest prev (ignores inversion); without bass the root stays lowest */
 } voice_opts_t;
 
-/* Voice c; prev (may be NULL or empty) is the last chord played, for voice leading. */
+/* A power chord (root, 5th, octave): voiced as it is, whatever VOICING and INVERSION say. */
+int is_power(const chord_t *c);
+/* Voice c; prev (may be NULL or empty) is the last chord played, for voice leading. A power chord keeps its
+ * shape (root at the bottom); voice leading only picks its octave. */
 void voice_chord(const chord_t *c, const voice_opts_t *o, const voicing_t *prev, voicing_t *out);
