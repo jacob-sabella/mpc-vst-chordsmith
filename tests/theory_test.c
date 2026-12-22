@@ -440,10 +440,10 @@ static void test_perform(void) {
     send(e, s, 0x90, 45, 100); run(e, s, 1);
     CHECK(ons() == 3 && ev[0][0] == 1 && ev[0][1] == 50, "root pad ii -> Dm (%d on, %d)", ons(), ev[0][1]);
     e->get_param(s, "chord", buf, sizeof buf); CHECK(!strncmp(buf, "Dm  ", 4), "chord '%s'", buf);
-    /* hold m7 (pad 2): re-chords the held root */
+    /* hold m7 (pad 2): re-chords the held root, sending only what changes: Dm -> Dm7 is one note-on (C) */
     ev_n = 0;
     send(e, s, 0x90, 37, 100); run(e, s, 1);
-    CHECK(offs() == 3 && ons() == 4, "m7 button re-chords (%d off, %d on)", offs(), ons());
+    CHECK(offs() == 0 && ons() == 1 && ev[0][1] == 60, "m7 button adds C only (%d off, %d on)", offs(), ons());
     e->get_param(s, "chord", buf, sizeof buf); CHECK(!strncmp(buf, "Dm7 ", 4), "chord '%s'", buf);
     /* and dim (pad 5) on top: Dm7b5; let go of dim and, RECHORD_MS (40 ms) later, it is back to the key's chord */
     send(e, s, 0x90, 40, 100); run(e, s, 1);
@@ -459,9 +459,9 @@ static void test_perform(void) {
     ev_n = 0;
     send(e, s, 0x80, 45, 0); run(e, s, 1);
     CHECK(offs() == 3 && ons() == 0, "root up releases (%d)", offs());
-    /* feedback during a re-chord: MPC echoes every note-on and note-off we send. The re-chord sends D F A off
-     * and D F A C on together; the echoed offs must not get through as keys let go (they did, and in BUTTONS
-     * mode every leaked note played another chord: a runaway cascade on the device) */
+    /* feedback during a re-chord: MPC echoes every note-on and note-off we send. The echoed re-chord must not
+     * get through as keys (it did, and in BUTTONS mode every leaked note played another chord: a runaway
+     * cascade on the device). The re-chord itself now sends only C on (D F A stay). */
     {
         int echo_ev[64][3], m = 0, from = 0;
         ev_n = 0;
@@ -476,7 +476,7 @@ static void test_perform(void) {
             run(e, s, 1);
             from = to;
         }
-        CHECK(ev_n == 3 + 3 + 4, "re-chord echoes play nothing (%d events, want 10)", ev_n);
+        CHECK(ev_n == 3 + 1, "re-chord echoes play nothing (%d events, want 4)", ev_n);
         e->get_param(s, "chord", buf, sizeof buf); CHECK(!strncmp(buf, "Dm7 ", 4), "still Dm7 after the echoes '%s'", buf);
         send(e, s, 0x80, 37, 0); run(e, s, 1);
         send(e, s, 0x80, 62, 0); run(e, s, 1);
@@ -704,13 +704,14 @@ static void test_routing(void) {
     send(e, s, 0x80, 41, 0); run(e, s, 1);
     CHECK(ons() == 3 && offs() == 0, "release re-chord waits (%d on)", ons());
     run(e, s, 15);
-    CHECK(ons() == 6 && offs() == 3 && sounding_pcs() == PCS3(0, 4, 7), "then the held root goes back to C (%d on, pcs %x)", ons(), sounding_pcs());
+    CHECK(ons() == 4 && offs() == 1 && sounding_pcs() == PCS3(0, 4, 7), "then the held root goes back to C, Eb -> E only (%d on, %d off, pcs %x)", ons(), offs(), sounding_pcs());
     /* a root pressed inside the wait is already built with the buttons now held: not played twice */
     send(e, s, 0x90, 45, 100); run(e, s, 1);
     send(e, s, 0x90, 41, 100); run(e, s, 1); send(e, s, 0x80, 41, 0); run(e, s, 1);
     int before = ons();
     send(e, s, 0x90, 47, 100); run(e, s, 20);   /* root IV pressed 1 block after MIN let go */
-    CHECK(ons() == before + 3 + 3 + 3, "IV plays once, only the two older roots re-chord (%d new on, want 9)", ons() - before);
+    /* IV: 3; I: Cm -> C sends E; ii: Dm either way, nothing */
+    CHECK(ons() == before + 3 + 1, "IV plays once, only the two older roots re-chord, by diff (%d new on, want 4)", ons() - before);
     send(e, s, 0x80, 44, 0); send(e, s, 0x80, 45, 0); send(e, s, 0x80, 47, 0); run(e, s, 1);
     CHECK(sounding() == 0, "all up (%d)", sounding());
 
@@ -800,6 +801,138 @@ static void test_routing(void) {
     e->destroy(s);
 }
 
+/* run blocks one at a time from block `from`, noting the block and note-on count of each block with note-ons
+ * (sent in the block or by MIDI just before it). ev_n restarts after every block, so long runs fit; bal_run
+ * keeps every note's on - off */
+static int hit_blk[64], hit_ons[64], hit_n, bal_run[16][128];
+static void run_hits(const mpc_engine_t *e, void *s, int from, int blocks) {
+    for (int b = 0; b < blocks; b++) {
+        run(e, s, 1);
+        for (int i = 0; i < ev_n; i++) bal_run[ev[i][0]][ev[i][1]] += ev[i][2] ? 1 : -1;
+        if (ons() && hit_n < 64) { hit_blk[hit_n] = from + b; hit_ons[hit_n++] = ons(); }
+        ev_n = 0;
+    }
+}
+static int bal_bad(void) {
+    int bad = 0;
+    for (int c = 0; c < 16; c++) for (int k = 0; k < 128; k++) bad += bal_run[c][k] != 0;
+    return bad;
+}
+
+/* A re-chord (button, CHORD TYPE, ADD switch) sends only the notes that change, and an arp or pattern keeps
+ * its step and timing through it */
+static void test_rechord(void) {
+    const mpc_engine_t *e = mpc_engine();
+    void *s = e->create(NULL);
+    e->set_param(s, "voice_lead", "0"); e->set_param(s, "input", "2");
+    run(e, s, 200);
+
+    /* a button that changes nothing sends nothing: C held, MAJ pressed (C is major already), let go */
+    ev_n = 0;
+    send(e, s, 0x90, 44, 100); run(e, s, 1);
+    CHECK(ons() == 3, "root I: C (%d)", ons());
+    ev_n = 0;
+    send(e, s, 0x90, 42, 100); run(e, s, 1); send(e, s, 0x80, 42, 0); run(e, s, 20);
+    CHECK(ev_n == 0, "MAJ on C: nothing sent (%d events)", ev_n);
+    /* MIN: Eb for E, nothing else */
+    send(e, s, 0x90, 41, 100); run(e, s, 1);
+    CHECK(ev_n == 2 && ev[0][2] == 0 && ev[0][1] % 12 == 4 && ev[1][2] && ev[1][1] % 12 == 3,
+          "MIN on C: E off then Eb on (%d events)", ev_n);
+    send(e, s, 0x80, 41, 0); send(e, s, 0x80, 44, 0); run(e, s, 20);
+    CHECK(sounding() == 0, "all up (%d)", sounding());
+
+    /* CHORD TYPE and the ADD switches on screen re-chord a root held now, by the same diff */
+    ev_n = 0;
+    send(e, s, 0x90, 60, 100); run(e, s, 1);   /* key C: AUTO = C */
+    e->set_param(s, "chord_type", "2"); run(e, s, 1);   /* MIN */
+    CHECK(ons() == 4 && offs() == 1 && sounding_pcs() == PCS3(0, 3, 7), "CHORD TYPE MIN while held: Cm by diff (%d on, %d off, pcs %x)", ons(), offs(), sounding_pcs());
+    e->set_param(s, "ext_m7", "1"); run(e, s, 1);
+    CHECK(ons() == 5 && offs() == 1 && sounding() == 4 && (sounding_pcs() & (1 << 10)), "ADD m7 while held: Bb joins (%d on)", ons());
+    int n0 = ev_n;
+    e->set_param(s, "chord_type", "2"); e->set_param(s, "ext_m7", "1"); run(e, s, 2);   /* the same values again */
+    CHECK(ev_n == n0, "unchanged CHORD TYPE / ADD: nothing (%d events)", ev_n - n0);
+    send(e, s, 0x80, 60, 0); run(e, s, 1);
+    CHECK(sounding() == 0, "Cm7 released (%d)", sounding());
+    /* a CHORD TYPE change with no root held, and with a latched chord, sends nothing */
+    e->set_param(s, "chord_type", "0"); e->set_param(s, "ext_m7", "0"); run(e, s, 1);
+    e->set_param(s, "latch", "1");
+    ev_n = 0;
+    send(e, s, 0x90, 60, 100); run(e, s, 1); send(e, s, 0x80, 60, 0); run(e, s, 1);
+    e->set_param(s, "chord_type", "2"); e->set_param(s, "ext_9", "1"); run(e, s, 2);
+    CHECK(ons() == 3 && offs() == 0, "latched C: CHORD TYPE leaves it alone (%d on, %d off)", ons(), offs());
+    e->set_param(s, "latch", "0"); e->set_param(s, "chord_type", "0"); e->set_param(s, "ext_9", "0"); run(e, s, 1);
+    CHECK(sounding() == 0, "LATCH off (%d)", sounding());
+
+    /* PATTERN 1 (x..x..x...x.x...) at 1/16: an extension pressed mid-step 2 (frame ~13000, the chord off)
+     * plays nothing then, and the hits land on the same blocks as with no press, Dm7 from then on */
+    e->set_param(s, "perform", "6");
+    int ref_blk[64], ref_n;
+    memset(bal_run, 0, sizeof bal_run);
+    hit_n = 0; ev_n = 0;
+    send(e, s, 0x90, 45, 100); run_hits(e, s, 0, 500);
+    send(e, s, 0x80, 45, 0); run_hits(e, s, 500, 2);
+    ref_n = hit_n; memcpy(ref_blk, hit_blk, sizeof ref_blk);
+    CHECK(ref_n == 4 && hit_ons[0] == 3, "pattern 1: 4 hits in 500 blocks (%d)", ref_n);
+    hit_n = 0;
+    send(e, s, 0x90, 45, 100); run_hits(e, s, 0, 101);
+    send(e, s, 0x90, 37, 100); run_hits(e, s, 101, 399);   /* m7 */
+    send(e, s, 0x80, 37, 0); send(e, s, 0x80, 45, 0); run_hits(e, s, 500, 20);
+    int same = hit_n == ref_n;
+    for (int i = 0; same && i < ref_n; i++) same = hit_blk[i] == ref_blk[i];
+    CHECK(same, "pattern grid unchanged by a press mid-step (%d hits, want %d; 2nd at %d, want %d)", hit_n, ref_n, hit_blk[1], ref_blk[1]);
+    CHECK(hit_n >= 2 && hit_ons[1] == 4, "the next hit is Dm7 (%d notes)", hit_n >= 2 ? hit_ons[1] : 0);
+    CHECK(!bal_bad(), "pattern: every note-on has its off (%d hanging)", bal_bad());
+    /* pressed while the hit sounds: only the new note joins it, at once; the grid stays */
+    hit_n = 0;
+    send(e, s, 0x90, 45, 100); run_hits(e, s, 0, 10);
+    send(e, s, 0x90, 37, 100); run_hits(e, s, 10, 490);
+    send(e, s, 0x80, 37, 0); send(e, s, 0x80, 45, 0); run_hits(e, s, 500, 20);
+    same = hit_n == ref_n + 1 && hit_blk[1] == 10 && hit_ons[1] == 1;
+    for (int i = 1; same && i < ref_n; i++) same = hit_blk[i + 1] == ref_blk[i];
+    CHECK(same, "press on a hit: C joins at once, grid kept (%d hits, at %d, %d notes)", hit_n, hit_n > 1 ? hit_blk[1] : -1, hit_n > 1 ? hit_ons[1] : 0);
+    CHECK(!bal_bad(), "pattern press on a hit: nothing hangs (%d)", bal_bad());
+
+    /* ARP UP: the arp goes on in time through a re-chord. C E G, MIN pressed while E sounds: E off, Eb on at
+     * once in its place, and the later steps on the same blocks */
+    e->set_param(s, "perform", "2");
+    hit_n = 0;
+    send(e, s, 0x90, 44, 100); run_hits(e, s, 0, 300);
+    send(e, s, 0x80, 44, 0); run_hits(e, s, 300, 2);
+    ref_n = hit_n; memcpy(ref_blk, hit_blk, sizeof ref_blk);
+    CHECK(ref_n >= 6, "arp reference (%d steps)", ref_n);
+    hit_n = 0;
+    send(e, s, 0x90, 44, 100); run_hits(e, s, 0, 60);   /* step 1 (E) sounds from block 43 */
+    send(e, s, 0x90, 41, 100);
+    {
+        int seen_off = 0, seen_on = 0;
+        run(e, s, 1);
+        for (int i = 0; i < ev_n; i++) {
+            bal_run[ev[i][0]][ev[i][1]] += ev[i][2] ? 1 : -1;
+            if (ev[i][2]) seen_on = ev[i][1]; else seen_off = ev[i][1];
+        }
+        CHECK(ev_n == 2 && seen_off % 12 == 4 && seen_on % 12 == 3, "arp: E -> Eb in place (%d events, off %d, on %d)", ev_n, seen_off, seen_on);
+    }
+    ev_n = 0;
+    run_hits(e, s, 61, 239);
+    send(e, s, 0x80, 41, 0); send(e, s, 0x80, 44, 0); run_hits(e, s, 300, 2);
+    same = hit_n == ref_n;
+    for (int i = 0; same && i < ref_n; i++) same = hit_blk[i] == ref_blk[i];
+    CHECK(same, "arp steps on the same blocks through a re-chord (%d steps, want %d)", hit_n, ref_n);
+    CHECK(!bal_bad(), "arp re-chord: nothing hangs (%d)", bal_bad());
+    e->set_param(s, "perform", "0");
+
+    /* a chord's notes kept through a re-chord are not sent again: echoes of the diff play nothing */
+    ev_n = 0;
+    send(e, s, 0x90, 45, 100); run(e, s, 1);
+    send(e, s, 0x90, 37, 100); run(e, s, 1);
+    for (int i = 0, to = ev_n; i < to; i++) send(e, s, (ev[i][2] ? 0x90 : 0x80) | ev[i][0], ev[i][1], ev[i][2]);
+    run(e, s, 1);
+    CHECK(ev_n == 4, "Dm, + m7, echoes: 4 events (%d)", ev_n);
+    send(e, s, 0x80, 37, 0); send(e, s, 0x80, 45, 0); run(e, s, 20);
+    CHECK(sounding() == 0, "all off at the end (%d)", sounding());
+    e->destroy(s);
+}
+
 /* What the device did (2026-10-06, Key 37): with MPC busy, our port's echoes came back later than the echo
  * window. A late echo of a quick key tap then played as a key: more chords, more echoes, and the keys' channel
  * taken for the echoes' own (status "SAME CH AS KEYS"). Late echoes must play nothing, however late. */
@@ -876,6 +1009,7 @@ int main(void) {
     test_engine();
     test_perform();
     test_routing();
+    test_rechord();
     test_late_echo();
     test_synth_load();
     printf("%s\n", fails ? "FAILED" : "PASSED");

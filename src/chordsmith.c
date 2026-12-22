@@ -33,8 +33,8 @@ enum { PF_CHORD, PF_SLOP, PF_ARP_UP, PF_ARP_DOWN, PF_ARP_UPDOWN, PF_HARP, PF_PAT
 static const char *const PATTERNS[3] = {"x..x..x...x.x...", "x.x.x.x.x.x.x.x.", "x..x..x.x..x..x."};
 enum { NUM_RATES = 6 };
 static const float RATE_BEATS[NUM_RATES] = {1.0f, 0.5f, 1.0f / 3, 0.25f, 1.0f / 6, 0.125f};   /* 1/4 1/8 1/8T 1/16 1/16T 1/32 */
-/* the panic and input-reset taps share the slot tap mask above the slots */
-enum { TAP_RESET = 30, TAP_PANIC = 31 };
+/* the panic, input-reset and re-chord taps share the slot tap mask above the slots */
+enum { TAP_RECHORD = 29, TAP_RESET = 30, TAP_PANIC = 31 };
 #define RECHORD_MS 40         /* a chord button let go re-chords the roots still held this much later (a roll-off changes nothing) */
 /* how an input note's note-on was handled, so its note-off goes the same way whatever the settings are by then */
 enum { RT_NONE, RT_CHORD, RT_THRU, RT_BUTTON = 16 };   /* RT_BUTTON + b: chord button pad b (0-7) */
@@ -271,37 +271,45 @@ static void release_latched(inst_t *s, int except) {
         if (id != except && s->held[id].active && s->held[id].latched) release(s, id);
 }
 
-/* id: the input note (or 128 + slot for a tap); slot: the screen tile to light (-1: none);
- * shift: octaves added after voicing (upper pad rows, keys); fl: spelling, -1 = the key's */
-static void play_chord(inst_t *s, int id, int slot, const chord_t *c, int shift, int vel, long release_at, int fl) {
-    voicing_t v;
-    int kind = s->held[id].root_kind, root = s->held[id].root;   /* kept across a re-chord */
-    release(s, id);
-    if (c->n <= 0) return;
+/* the notes a held chord sends, in order, and the channel each goes out on */
+typedef struct { int n; int note[MAX_OUT]; unsigned char ch[MAX_OUT]; } notes_t;
+
+/* voice c (VOICING, INVERSION, OCTAVE, VOICE LEAD, BASS, the dial) and lay it out as the notes to send:
+ * shift: octaves added after voicing (upper pad rows, keys); perform: HARP runs it up four octaves.
+ * v gets the voicing, for the text. */
+static void build_voicing(inst_t *s, const chord_t *c, int shift, int perform, voicing_t *v, notes_t *out) {
     voice_opts_t o = {s->p[P_VOICING], s->p[P_INVERSION], s->p[P_OCTAVE] - 2, s->p[P_BASS], s->p[P_VOICE_LEAD]};
-    voice_chord(c, &o, &s->prev, &v);
-    s->prev = v;
-    dial(&v, s->p[P_VDIAL], s->p[P_BASS]);
-    set_text(s, c, &v, fl);
+    voice_chord(c, &o, &s->prev, v);
+    s->prev = *v;
+    dial(v, s->p[P_VDIAL], s->p[P_BASS]);
+    int ch = clampi(s->p[P_CHANNEL], 1, 16) - 1, bass_ch = s->p[P_BASS_CH] ? s->p[P_BASS_CH] - 1 : ch;
+    int octaves = perform == PF_HARP ? 4 : 1;
+    out->n = 0;
+    for (int o8 = 0; o8 < octaves; o8++)
+        for (int i = 0; i < v->n && out->n < MAX_OUT; i++) {
+            if (o8 && s->p[P_BASS] && i == 0 && v->n > 1) continue;   /* the harp runs the chord, not the bass */
+            int n = v->note[i] + 12 * (shift + o8);
+            if (n < 0 || n > 127) continue;
+            out->ch[out->n] = (unsigned char)(s->p[P_BASS] && i == 0 && v->n > 1 ? bass_ch : ch);
+            out->note[out->n++] = n;
+        }
+}
+
+/* a new chord on id (released already): its notes due from now (strum, slop, harp), arp/pattern from step 0 */
+static void start_chord(inst_t *s, int id, int slot, const notes_t *nt, int vel, long release_at, int perform) {
     held_t *h = &s->held[id];
+    int kind = h->root_kind, root = h->root;   /* kept across a re-chord */
     memset(h, 0, sizeof *h);
     h->active = 1;
     h->slot = slot;
     h->root_kind = kind;
     h->root = root;
-    int ch = clampi(s->p[P_CHANNEL], 1, 16) - 1, bass_ch = s->p[P_BASS_CH] ? s->p[P_BASS_CH] - 1 : ch;
     h->vel = s->p[P_VEL_MODE] == 1 ? s->p[P_VELOCITY] : clampi(vel, 1, 127);
     h->release_at = release_at;
-    h->perform = clampi(s->p[P_PERFORM], 0, NUM_PERFORM - 1);
-    int octaves = h->perform == PF_HARP ? 4 : 1;
-    for (int o8 = 0; o8 < octaves; o8++)
-        for (int i = 0; i < v.n && h->n < MAX_OUT; i++) {
-            if (o8 && s->p[P_BASS] && i == 0 && v.n > 1) continue;   /* the harp runs the chord, not the bass */
-            int n = v.note[i] + 12 * (shift + o8);
-            if (n < 0 || n > 127) continue;
-            h->ch[h->n] = (unsigned char)(s->p[P_BASS] && i == 0 && v.n > 1 ? bass_ch : ch);
-            h->note[h->n++] = n;
-        }
+    h->perform = perform;
+    h->n = nt->n;
+    memcpy(h->note, nt->note, sizeof h->note);
+    memcpy(h->ch, nt->ch, sizeof h->ch);
     long gap = (long)s->p[P_STRUM] * SR / 1000, step = step_frames(s);
     h->step_len = step;
     h->next_step = s->now;
@@ -315,11 +323,86 @@ static void play_chord(inst_t *s, int id, int slot, const chord_t *c, int shift,
     }
 }
 
+/* id: the input note (or 128 + slot for a tap); slot: the screen tile to light (-1: none);
+ * shift: octaves added after voicing (upper pad rows, keys); fl: spelling, -1 = the key's */
+static void play_chord(inst_t *s, int id, int slot, const chord_t *c, int shift, int vel, long release_at, int fl) {
+    release(s, id);
+    if (c->n <= 0) return;
+    int perform = clampi(s->p[P_PERFORM], 0, NUM_PERFORM - 1);
+    voicing_t v;
+    notes_t nt;
+    build_voicing(s, c, shift, perform, &v, &nt);
+    set_text(s, c, &v, fl);
+    start_chord(s, id, slot, &nt, vel, release_at, perform);
+}
+
+/* ARP: the note index step k plays */
+static int arp_index(const held_t *h, int step) {
+    int len = h->perform == PF_ARP_UPDOWN && h->n > 2 ? 2 * h->n - 2 : h->n, k = step % len;
+    return h->perform == PF_ARP_DOWN ? h->n - 1 - k : k < h->n ? k : 2 * h->n - 2 - k;
+}
+
+/* a sounding chord changes notes (a re-chord): only what changed is sent. A note in both stays as it is
+ * (sounding or still due); a note gone is let go if it sounds; a new note is due now (or when the strum/harp
+ * would have played that place), and with ARP/PATTERN it sounds at once only if the figure is sounding there.
+ * The arp/pattern step, its timing and the velocity are kept, so the figure goes on in time. */
+static void retune(inst_t *s, held_t *h, const notes_t *nt) {
+    int on = h->n, onote[MAX_OUT];
+    unsigned char och[MAX_OUT];
+    long odue[MAX_OUT];
+    unsigned osent = h->sent, used = 0, sent = 0, added = 0;
+    memcpy(onote, h->note, sizeof onote);
+    memcpy(och, h->ch, sizeof och);
+    memcpy(odue, h->due, sizeof odue);
+    for (int j = 0; j < nt->n; j++) {
+        int i = 0;
+        while (i < on && ((used & (1u << i)) || onote[i] != nt->note[j] || och[i] != nt->ch[j])) i++;
+        if (i < on) {
+            used |= 1u << i;
+            h->due[j] = odue[i];
+            if (osent & (1u << i)) sent |= 1u << j;
+        } else {
+            added |= 1u << j;
+            h->due[j] = j < on && odue[j] > s->now ? odue[j] : s->now;
+        }
+    }
+    for (int i = 0; i < on; i++)
+        if (!(used & (1u << i)) && (osent & (1u << i))) note_off(s, och[i], onote[i]);
+    h->n = nt->n;
+    memcpy(h->note, nt->note, sizeof h->note);
+    memcpy(h->ch, nt->ch, sizeof h->ch);
+    h->sent = sent;
+    if (h->n <= 0) return;
+    if (h->perform >= PF_PAT1) {   /* the pattern is on a hit: the new notes join it */
+        if (osent)
+            for (int j = 0; j < h->n; j++)
+                if (added & (1u << j)) { note_on(s, h->ch[j], h->note[j], h->vel); h->sent |= 1u << j; }
+    } else if (h->perform >= PF_ARP_UP && h->perform <= PF_ARP_UPDOWN) {   /* the arp note sounding went: its place's new note */
+        if (osent && !sent && h->step > 0) {
+            int i = arp_index(h, h->step - 1);
+            note_on(s, h->ch[i], h->note[i], h->vel);
+            h->sent = 1u << i;
+        }
+    }
+}
+
+/* re-chord a sounding chord in place: nothing is sent if the notes come out the same */
+static void rechord_diff(inst_t *s, int id, int slot, const chord_t *c, int shift, int fl) {
+    held_t *h = &s->held[id];
+    if (c->n <= 0) { release(s, id); return; }
+    voicing_t v;
+    notes_t nt;
+    build_voicing(s, c, shift, h->perform, &v, &nt);
+    h->slot = slot;
+    if (nt.n == h->n && !memcmp(nt.note, h->note, nt.n * sizeof nt.note[0]) && !memcmp(nt.ch, h->ch, nt.n)) return;
+    set_text(s, c, &v, fl);
+    retune(s, h, &nt);
+}
+
 /* ARP: one note at a time, a step apart; the last one sounds until the next */
 static void arp_step(inst_t *s, held_t *h, long until) {
     while (h->n > 0 && h->next_step < until) {
-        int len = h->perform == PF_ARP_UPDOWN && h->n > 2 ? 2 * h->n - 2 : h->n, k = h->step % len;
-        int i = h->perform == PF_ARP_DOWN ? h->n - 1 - k : k < h->n ? k : 2 * h->n - 2 - k;
+        int i = arp_index(h, h->step);
         for (int j = 0; j < h->n; j++)
             if (h->sent & (1u << j)) { note_off(s, h->ch[j], h->note[j]); h->sent &= ~(1u << j); }
         note_on(s, h->ch[i], h->note[i], h->vel);
@@ -383,8 +466,10 @@ static void play_key(inst_t *s, int note, int vel) {
  * KEY/SCALE; every key (any note outside the pad range) plays its own root. With no type button held the
  * screen's CHORD TYPE applies (AUTO: the chord the key/scale gives that root), and the screen's extension
  * switches add to the held ones. Pressing a button while a root is held re-chords it at once; letting one go
- * re-chords it RECHORD_MS later if the root is still down. A latched chord is never re-chorded. */
-static void button_play(inst_t *s, int id, int vel) {
+ * re-chords it RECHORD_MS later if the root is still down; turning CHORD TYPE or an ADD switch on screen
+ * re-chords it in the next block. A re-chord sends only the notes that change and keeps the arp/pattern in
+ * time (rechord_diff). A latched chord is never re-chorded. */
+static void button_play(inst_t *s, int id, int vel, int re) {
     held_t *h = &s->held[id];
     int pc, shift, slot = -1, fl;
     if (h->root_kind == 2) {   /* a root pad: scale degree, the eighth an octave up */
@@ -402,7 +487,8 @@ static void button_play(inst_t *s, int id, int vel) {
               (s->p[P_X9] ? BX_9 : 0);
     chord_t c;
     button_chord(s->p[P_KEY], s->p[P_SCALE], pc, type, ext, &c, s->qbuf, sizeof s->qbuf, &fl);
-    play_chord(s, id, slot, &c, shift, vel, 0, fl);
+    if (re && h->active) rechord_diff(s, id, slot, &c, shift, fl);   /* only the notes that change */
+    else play_chord(s, id, slot, &c, shift, vel, 0, fl);
     h->gen = s->btn_gen;
 }
 
@@ -411,7 +497,7 @@ static void button_play(inst_t *s, int id, int vel) {
 static void rechord(inst_t *s) {
     for (int id = 0; id < 128; id++) {
         held_t *h = &s->held[id];
-        if (h->active && h->root_kind && !h->latched && h->gen != s->btn_gen) button_play(s, id, h->vel);
+        if (h->active && h->root_kind && !h->latched && h->gen != s->btn_gen) button_play(s, id, h->vel, 1);
     }
 }
 
@@ -577,7 +663,7 @@ static void midi(void *inst, const uint8_t *msg, int len) {
         held_t *h = &s->held[note];
         h->root_kind = s->p[P_PAD_BTNS] && d >= NUM_SLOTS && d < 2 * NUM_SLOTS ? 2 : 1;
         h->root = h->root_kind == 2 ? d - NUM_SLOTS : note;
-        button_play(s, note, vel);
+        button_play(s, note, vel, 0);
         return;
     }
     if (s->p[P_INPUT] == IN_KEYS) {
@@ -592,6 +678,10 @@ static void render(void *inst, int16_t *out, int frames) {
     unsigned taps = atomic_exchange(&s->taps, 0);
     if (taps & (1u << TAP_PANIC)) panic(s);
     if (taps & (1u << TAP_RESET)) reset_input(s);
+    if (taps & (1u << TAP_RECHORD)) {   /* CHORD TYPE or an ADD switch changed: re-chord the roots held now */
+        s->btn_gen++;
+        if (!s->rechord_at) rechord(s);   /* a button release pending: that re-chord picks it up, when it is due */
+    }
     if (s->rechord_at && s->now >= s->rechord_at) { s->rechord_at = 0; rechord(s); }
     if (!s->p[P_LATCH]) release_latched(s, -1);
     for (int i = 0; i < NUM_SLOTS; i++)
@@ -660,6 +750,8 @@ static void set_param(void *inst, const char *key, const char *val) {
         s->p[i] = clampi((int)lround(atof(val)), PDEF[i].min, PDEF[i].max);
         if (s->p[i] != was && (i == P_INPUT || i == P_PAD_BTNS || i == P_PAD_BASE || i == P_SPLIT || i == P_SPLIT_NOTE))
             atomic_fetch_or(&s->taps, 1u << TAP_RESET);   /* the audio thread ends what the keys hold (reset_input) */
+        if (s->p[i] != was && (i == P_CTYPE || i == P_X6 || i == P_XM7 || i == P_XMAJ7 || i == P_X9 || i == P_EXT))
+            atomic_fetch_or(&s->taps, 1u << TAP_RECHORD);   /* the audio thread re-chords the held button roots */
     }
     else if ((sl = slot_index(key, "")) >= 0) {
         if (atof(val) > 0.5) atomic_fetch_or(&s->taps, 1u << sl);

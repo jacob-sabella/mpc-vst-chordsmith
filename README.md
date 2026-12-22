@@ -39,8 +39,9 @@ from a script: [docs/chordsmith.mp4](docs/chordsmith.mp4) (two minutes, with cap
 - **BUTTONS**: with PLAY FROM = BUTTONS, build each chord from a root and buttons, the way a chord keyboard
   works: hold a chord type (DIM, MIN, MAJ, SUS4) and any extensions (6, m7, maj7, 9) and play a root. With no
   type held the screen's CHORD TYPE applies; AUTO is the chord KEY/SCALE gives that root, so plain roots
-  play in key. The screen's ADD switches add to whatever is held, and changing buttons while a chord sounds
-  re-chords it. Combinations add up: MAJ + 9 is maj9, MIN + 6 + 9 is m6/9, a 9 alone brings the key's 7th
+  play in key. The screen's ADD switches add to whatever is held. Changing buttons, CHORD TYPE or an ADD
+  switch while you hold a root re-chords it, sending only the notes that change, and an arp or pattern
+  carries on in time (a latched chord stays as it was). Combinations add up: MAJ + 9 is maj9, MIN + 6 + 9 is m6/9, a 9 alone brings the key's 7th
   with it. With **PAD BUTTONS** on, pads 1-4 are the extensions, pads 5-8 the chord types and pads 9-16 the
   roots I-vii and I an octave up; keys play the chord on their own note. **LATCH** keeps a chord sounding
   after you let go, until the next one.
