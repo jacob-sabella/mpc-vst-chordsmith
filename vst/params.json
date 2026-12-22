@@ -170,9 +170,10 @@
       "options": [
         "Pads",
         "Keys",
-        "Buttons"
+        "Buttons",
+        "Pads+Keys"
       ],
-      "default": 0,
+      "default": 3,
       "qlink_ticks": 6
     },
     {
@@ -646,6 +647,33 @@
       "name": "Played",
       "display": "string",
       "type": "readout"
+    },
+    {
+      "key": "one_chord",
+      "name": "One Chord",
+      "options": [
+        "Off",
+        "On"
+      ],
+      "default": 1,
+      "qlink_ticks": 6
+    },
+    {
+      "key": "pad_learn",
+      "name": "Pad 1 Learn",
+      "min": 0,
+      "max": 1,
+      "momentary": true
+    },
+    {
+      "key": "sound_auto",
+      "name": "Preview Auto",
+      "options": [
+        "Off",
+        "On"
+      ],
+      "default": 1,
+      "qlink_ticks": 6
     }
   ]
 }

@@ -21,9 +21,11 @@ from a script: [docs/chordsmith.mp4](docs/chordsmith.mp4) (two minutes, with cap
 
 ## What it does
 
-- **PLAY**: **PLAY FROM** picks what plays the chords (PADS, KEYS or the chord BUTTONS), and the
+- **PLAY**: **PLAY FROM** picks what plays the chords (PADS, KEYS, the chord BUTTONS, or PADS+KEYS, the
+  default: notes from PAD 1 NOTE to 15 above it play the pads' chords and every other note plays as a key,
+  so pads and a keybed both work without changing anything), and the
   **PREVIEW SYNTH** switch and the output line at the bottom say where they go ("PREVIEW SYNTH + MIDI OUT
-  CH 2"). KEY + SCALE (major, minor, harmonic/melodic minor, the modes) gives eight chords: the seven
+  CH 2"). **ALL OFF**, next to the PLAYED line, is ALL NOTES OFF. KEY + SCALE (major, minor, harmonic/melodic minor, the modes) gives eight chords: the seven
   diatonic chords and the tonic an octave up, as triads, 7ths, 9ths, sus2 or sus4 (a sus is built on each
   degree's root, so every pad is a real sus chord). CHORDS FROM = SET swaps
   them for one of 20 progression sets (Pop Axis, Neo Soul, Jazz ii-V-I, Lo-Fi, Trap Minor, Andalusian, …),
@@ -38,10 +40,13 @@ from a script: [docs/chordsmith.mp4](docs/chordsmith.mp4) (two minutes, with cap
   PLAYED line lists the last chords, newest first, and the bottom line names what just played, note by
   note, spelled from the chord (Cdim is C Eb Gb). A note that isn't a pad (PLAY FROM = PADS) plays nothing and the bottom line says so: `NOTE 72 IS
   NOT A PAD 36-51: SET PAD 1 NOTE`. Once Chordsmith's own notes come back into its track, the output line
-  adds `PORT ON`: MPC has the port enabled.
+  adds `PORT ON`: MPC has the port enabled. With PREVIEW SYNTH's AUTO OFF on (the default), the preview synth
+  then goes quiet, and the line reads `MIDI OUT CH 2, PORT ON (PREVIEW AUTO OFF)`.
 - **VOICE**: close, drop 2, drop 3 or spread voicings, inversions, octave, a bass note, and **voice
   leading** (each chord takes the inversion nearest the last one; pad 8, the tonic an octave up, stays an
-  octave above pad 1). Strum (0-100 ms between notes, up or
+  octave above pad 1). Voice leading keeps the chord's root as the lowest note and moves only the notes above
+  it (the root goes to the nearest root below them, between E2 and B3 at OCTAVE 0), so Am7 after C is A C E G,
+  not C E G A, which sounds as C6. With BASS NOTE on, the added bass is the root, as before. Strum (0-100 ms between notes, up or
   down) and played or fixed velocity.
 - **BUTTONS**: with PLAY FROM = BUTTONS, build each chord from a root and buttons, the way a chord keyboard
   works: hold a chord type (DIM, MIN, MAJ, SUS4) and any extensions (6, m7, maj7, 9) and play a root. With no
@@ -54,7 +59,10 @@ from a script: [docs/chordsmith.mp4](docs/chordsmith.mp4) (two minutes, with cap
   carries on in time (a latched chord stays as it was). Combinations add up: MAJ + 9 is maj9, MIN + 6 + 9 is m6/9, a 9 alone brings the key's 7th
   with it. With **PAD BUTTONS** on, pads 1-4 are the extensions, pads 5-8 the chord types and pads 9-16 the
   roots I-vii and I an octave up; keys play the chord on their own note. **LATCH** keeps a chord sounding
-  after you let go, until the next one.
+  after you let go, until the next one; pressing the key or pad that holds it again stops it (the bottom line
+  says `STOPPED`). **ONE CHORD** (on by default, here and on PERFORM) plays one chord at a time: a new chord
+  ends the one held, and letting it go brings back the newest chord still held, as a mono synth does with
+  notes. Off, every key held sounds its own chord.
 - **PERFORM**: how a chord is played, in time with the project tempo: all at once (CHORD), loosely
   (SLOP), arpeggiated up, down or up/down, run across four octaves (HARP), or as one of three rhythms
   (PATTERN 1-3), at 1/4 to 1/32 notes. While MPC plays, the arp, harp and patterns run on the song
@@ -68,11 +76,13 @@ from a script: [docs/chordsmith.mp4](docs/chordsmith.mp4) (two minutes, with cap
   BASS CHANNEL sends the bass note on its own MIDI channel, for a separate bass sound. Keep it off the
   channel your keys use: the stepper shows `= KEYS' CH` if it is on it (the same echo trap as MIDI CHANNEL,
   below).
-- **SETUP**: PAD 1 NOTE (pads 1-8 play the chords from it, pads 9-16 the same chords an octave up), the
+- **SETUP**: PAD 1 NOTE (pads 1-8 play the chords from it, pads 9-16 the same chords an octave up; press
+  **LEARN** and hit pad 1 to set it from the pad itself), the
   MIDI channel (2 by default; see below), ALL NOTES OFF, the port status, and the **preview synth** level:
   with PREVIEW SYNTH on (the default) Chordsmith plays its chords itself on a simple electric-piano-ish
-  synth, so you can try it without routing anything. Turn it off once the MIDI port drives a real
-  instrument. The SETUP Q-Links are the preview synth, its level, KEY MAP and SPLIT POINT; PAD 1 NOTE and
+  synth, so you can try it without routing anything. **AUTO OFF** (on by default) turns it quiet by itself
+  once Chordsmith's notes come back into its track, which means the MIDI port is on in MPC; ALL NOTES OFF
+  doesn't bring it back. Turn AUTO OFF off to keep hearing it, or PREVIEW SYNTH off to never hear it. The SETUP Q-Links are the preview synth, its level, KEY MAP and SPLIT POINT; PAD 1 NOTE and
   the MIDI channel are only on their steppers, so a brushed knob can't move them. PLAY FROM = KEYS plays chords from the MPC's keybed (MPC Key 37/61) or any MIDI keyboard on
   the track; MPCs without keys just leave it on PADS. Two key maps:
   - **WHITE KEYS**: C-B play chords 1-7 of whatever is loaded (scale or set), in any octave.
@@ -98,7 +108,9 @@ MPC OS ignores a plugin's VST MIDI output, so Chordsmith sends its notes through
 2. Preferences → MIDI: enable **Track** on "Chordsmith MIDI Out" (MPC finds the port by itself, without a restart).
 3. On the track with the instrument you want to hear, set its MIDI input to that port and turn monitoring on.
 
-Turn PREVIEW SYNTH off (PLAY or SETUP tab), or you'll hear the preview synth on Chordsmith's track as well.
+With AUTO OFF on (the default), the preview synth goes quiet by itself once step 2 is done and a chord's
+notes come back into Chordsmith's track. Otherwise turn PREVIEW SYNTH off (PLAY or SETUP tab), or you'll hear
+the preview synth on Chordsmith's track as well.
 
 MPC enables new MIDI ports for track input by default, so Chordsmith's own notes can come back into its
 track. It ignores them, but MPC merges an echoed note with a key you're holding on the same note and
@@ -109,7 +121,17 @@ it is the bass channel that clashes). Changing either channel clears it.
 
 PAD 1 NOTE has to match the notes your pads send. MPC's pad modes (a scale layout, for example) send other
 notes, so set the track's pads to plain chromatic notes from PAD 1 NOTE (36 = C1 by default) for PADS and
-the pad buttons.
+the pad buttons, or press LEARN on SETUP and hit pad 1: the note it sends becomes PAD 1 NOTE (the pads after it
+still have to send the 15 notes above it).
+
+### Changes in behaviour for projects saved by earlier releases
+
+- New instances start with PLAY FROM = PADS+KEYS, ONE CHORD on and AUTO OFF on. A project saved before
+  ONE CHORD and AUTO OFF existed loads with both off, so it plays as it did; its PLAY FROM is its own.
+- VOICE LEAD now keeps the root as the lowest note in every project that has it on (the default), so a
+  voice-led progression sounds different from before: the root is in the bass instead of whichever chord note
+  was nearest.
+- Pressing the key or pad of a latched chord again stops it instead of playing it again.
 
 ## Building
 

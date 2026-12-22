@@ -378,6 +378,31 @@ static int center(const voicing_t *v) {
     return v->n ? s / v->n : 0;
 }
 
+/* VOICE LEAD without BASS NOTE keeps the root the lowest note (a listener hears the bottom note as the root: Am7 led
+ * to C E G A sounds as C6). The lowest root note of the shape moves down under the others; with nowhere to go (below
+ * note 0) the shape stays as it is. */
+static void root_down(const chord_t *c, voicing_t *v) {
+    if (v->n < 2 || ((v->note[0] - c->root) % 12 + 12) % 12 == 0) return;
+    for (int i = 1; i < v->n; i++)
+        if (((v->note[i] - c->root) % 12 + 12) % 12 == 0) {
+            int r = v->note[i];
+            while (r > v->note[0]) r -= 12;
+            if (r < 0) return;
+            v->note[i] = r;
+            qsort(v->note, v->n, sizeof(int), cmp_int);
+            return;
+        }
+}
+
+/* v without its lowest note: the upper voices, which voice leading moves */
+static void upper_of(const voicing_t *v, voicing_t *u) {
+    *u = *v;
+    if (u->n > 1) {
+        u->n--;
+        memmove(u->note, u->note + 1, u->n * sizeof(int));
+    }
+}
+
 void voice_chord(const chord_t *c, const voice_opts_t *o, const voicing_t *prev, voicing_t *out) {
     memset(out, 0, sizeof *out);
     if (!c || c->n <= 0) return;
@@ -385,20 +410,36 @@ void voice_chord(const chord_t *c, const voice_opts_t *o, const voicing_t *prev,
     int root_midi = 48 + c->root + 12 * oct;
     voicing_t best;
     shape(c, o->voicing, o->inversion < 0 ? 0 : o->inversion, root_midi, &best);
+    if (o->voice_lead && !o->bass) root_down(c, &best);   /* the first chord too: the root stays the bass */
     if (o->voice_lead && prev && prev->n > 0) {
         /* the chord stays near the octave setting's register, so leading can't walk off the keyboard */
         int target = 60 + 12 * oct, best_cost = 1 << 30;
-        voicing_t prev_upper = *prev;
-        if (o->bass && prev_upper.n > 1) {   /* lead the upper voices only; the bass is added below */
-            prev_upper.n--;
-            memmove(prev_upper.note, prev_upper.note + 1, prev_upper.n * sizeof(int));
-        }
+        /* lead the upper voices only: the bass (BASS NOTE) is added below, and without it the root goes to the
+         * bottom (root_down), where it moves to the nearest root under the rest */
+        voicing_t prev_upper;
+        upper_of(prev, &prev_upper);
         for (int inv = 0; inv < c->n; inv++)
             for (int sh = -12; sh <= 12; sh += 12) {
-                voicing_t v;
+                voicing_t v, u;
                 shape(c, o->voicing, inv, root_midi + sh, &v);
-                int cost = 2 * distance(&v, &prev_upper) + abs(center(&v) - target);
-                if (cost < best_cost) { best_cost = cost; best = v; }
+                if (o->bass) {
+                    int cost = 2 * distance(&v, &prev_upper) + abs(center(&v) - target);
+                    if (cost < best_cost) { best_cost = cost; best = v; }
+                    continue;
+                }
+                root_down(c, &v);
+                upper_of(&v, &u);
+                int cost = 2 * distance(&u, &prev_upper) + abs(center(&u) - target);
+                /* the root right under the rest, or an octave lower where that is nearer the last root (a bass line
+                 * moves by step or a 4th/5th rather than a 6th) and no wider than a 10th under the next note; kept
+                 * in E2..B3 around the OCTAVE setting, so a walking bass can't sink or climb out of register */
+                for (int low = 0; low < 2; low++) {
+                    if (low && (v.n < 2 || v.note[0] < 12 || v.note[1] - (v.note[0] - 12) > 16)) break;
+                    if (low) v.note[0] -= 12;
+                    int lo = 40 + 12 * oct, hi = 59 + 12 * oct, b = v.note[0];
+                    int total = cost + abs(b - prev->note[0]) + 1000 * (b < lo ? lo - b : b > hi ? b - hi : 0);
+                    if (total < best_cost) { best_cost = total; best = v; }
+                }
             }
     }
     if (o->bass) {

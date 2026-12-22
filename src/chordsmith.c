@@ -51,6 +51,7 @@ enum {
     P_CTYPE, P_X6, P_XM7, P_XMAJ7, P_X9, P_PAD_BTNS, P_LATCH, P_VDIAL, P_PERFORM, P_RATE, P_BASS_CH,
     P_EDIT, P_CROOT, P_CQUAL = P_CROOT + NUM_SLOTS,   /* CUSTOM: root and quality per slot */
     P_LAST_SRC = P_CQUAL + NUM_SLOTS,   /* hidden: SCALE or SET, whichever showed last (what COPY takes into CUSTOM) */
+    P_ONE_CHORD, P_SOUND_AUTO,
     NUM_P
 };
 static const struct { const char *key; int min, max, def; } PDEF[NUM_P] = {
@@ -58,7 +59,7 @@ static const struct { const char *key; int min, max, def; } PDEF[NUM_P] = {
     {"set", 0, 255, 0}, {"extension", 0, NUM_EXTS - 1, EXT_7TH}, {"voicing", 0, NUM_VOICINGS - 1, VOICE_CLOSE},
     {"inversion", 0, 3, 0}, {"octave", 0, 4, 2}, {"voice_lead", 0, 1, 1}, {"bass", 0, 1, 0},
     {"strum", 0, 100, 0}, {"strum_dir", 0, 1, 0}, {"vel_mode", 0, 1, 0}, {"velocity", 1, 127, 100},
-    {"input", 0, 2, 0}, {"pad_base", 0, 120, 36}, {"channel", 1, 16, 2},
+    {"input", 0, 3, 3}, {"pad_base", 0, 120, 36}, {"channel", 1, 16, 2},
     {"key_map", 0, 1, 0}, {"split", 0, 1, 0}, {"split_note", 0, 127, 60},
     {"sound", 0, 1, 1}, {"synth_level", 0, 100, 70},
     {"chord_type", 0, NUM_BTYPES - 1, BT_AUTO}, {"ext_6", 0, 1, 0}, {"ext_m7", 0, 1, 0}, {"ext_maj7", 0, 1, 0},
@@ -70,10 +71,16 @@ static const struct { const char *key; int min, max, def; } PDEF[NUM_P] = {
     {"cust_qual_1", 0, 127, 0}, {"cust_qual_2", 0, 127, 0}, {"cust_qual_3", 0, 127, 0}, {"cust_qual_4", 0, 127, 0},
     {"cust_qual_5", 0, 127, 0}, {"cust_qual_6", 0, 127, 0}, {"cust_qual_7", 0, 127, 0}, {"cust_qual_8", 0, 127, 0},
     {"last_src", 0, 1, 0},   /* not in params.json: saved in the state only, so COPY after a reload takes the same chords */
+    /* ONE CHORD: a new chord ends the others held, and letting it go brings back the newest still held. PREVIEW AUTO:
+     * the preview synth goes quiet once Chordsmith's notes come back into its track (the port is routed in MPC).
+     * Both default on; a project saved before they existed loads with them off (load_state), as it played. */
+    {"one_chord", 0, 1, 1}, {"sound_auto", 0, 1, 1},
 };
+/* params added after a release: the value a saved state without them gets, so an old project plays as it did */
+static const struct { int p; int legacy; } ADDED[] = {{P_ONE_CHORD, 0}, {P_SOUND_AUTO, 0}};
 enum { SRC_SCALE, SRC_SET, SRC_CUSTOM };
 enum { TRAIL_N = 8, TRAIL_LEN = 12 };
-enum { IN_PADS, IN_KEYS, IN_BUTTONS };
+enum { IN_PADS, IN_KEYS, IN_BUTTONS, IN_PADS_KEYS };   /* PADS+KEYS: the pad range plays pads, other notes keys */
 enum { MAP_WHITE, MAP_SCALE };
 
 typedef struct {
@@ -137,6 +144,13 @@ typedef struct {
     char trail[TRAIL_N][TRAIL_LEN];   /* the last chords played, oldest first (the PLAYED line shows them newest first) */
     int trail_n;
     int echo_clash;              /* our port echoed back on the keys' own channel (that channel, 1-16; 0 = none): MPC merges those notes */
+    int routed;                  /* our notes have come back once (the port is on in MPC): PREVIEW AUTO mutes the synth.
+                                  * Unlike echo_seen, ALL NOTES OFF keeps it, so the synth doesn't come back after a panic */
+    /* ONE CHORD: the order input notes were pressed in and their velocity, to fall back to the newest still held */
+    unsigned press_n, press_at[128];
+    unsigned char in_vel[128];
+    atomic_int learn;            /* PAD 1 NOTE LEARN pressed: the next note-on sets PAD 1 NOTE */
+    int learned;                 /* PAD 1 NOTE was set by a learn: tell the host (mpc_engine_changed) */
 } inst_t;
 
 static const char *const NAMES[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
@@ -191,7 +205,7 @@ static int echoed(inst_t *s, int ch, int n, int on) {
      * still be sounding, and a held key let go is a key whatever we sent */
     if (ch == s->in_ch && (on ? !s->ref[ch][n] : s->held[n].active)) return 0;
     pend[n]--;
-    s->echo_seen = 1;
+    s->echo_seen = s->routed = 1;
     return 1;
 }
 
@@ -206,11 +220,14 @@ static void check_clash(inst_t *s) {
             s->now - s->on_at[ch][n] > ECHO_FRAMES) { s->echo_clash = ch + 1; return; }
 }
 
+/* the preview synth plays: PREVIEW SYNTH on, and not muted by PREVIEW AUTO once the port is routed */
+static int synth_on(const inst_t *s) { return s->p[P_SOUND] && !(s->p[P_SOUND_AUTO] && s->routed); }
+
 static void note_on(inst_t *s, int ch, int n, int vel) {
     if (s->ref[ch][n]) send(s, ch, n, 0);   /* retrigger a note two chords share */
     if (s->ref[ch][n] < 255) s->ref[ch][n]++;
     send(s, ch, n, vel);
-    if (s->p[P_SOUND]) synth_note(&s->synth, n, vel);
+    if (synth_on(s)) synth_note(&s->synth, n, vel);
 }
 
 static void note_off(inst_t *s, int ch, int n) {
@@ -718,6 +735,30 @@ static void poll_reset(inst_t *s) {
     if (atomic_fetch_and(&s->taps, ~(1u << TAP_RESET)) & (1u << TAP_RESET)) reset_input(s);
 }
 
+/* an input note in the pad range (PAD 1 NOTE .. +15) */
+static int in_pads(const inst_t *s, int note) { int d = note - s->p[P_PAD_BASE]; return d >= 0 && d < 2 * NUM_SLOTS; }
+
+/* the chord an input note plays (its route is RT_CHORD), from the settings now */
+static void chord_on(inst_t *s, int note, int vel) {
+    int d = note - s->p[P_PAD_BASE], in = s->p[P_INPUT];
+    if (in == IN_BUTTONS) {
+        held_t *h = &s->held[note];
+        h->root_kind = s->p[P_PAD_BTNS] && d >= NUM_SLOTS && d < 2 * NUM_SLOTS ? 2 : 1;
+        h->root = h->root_kind == 2 ? d - NUM_SLOTS : note;
+        button_play(s, note, vel, 0);
+    } else if (in == IN_KEYS || (in == IN_PADS_KEYS && !in_pads(s, note))) play_key(s, note, vel);
+    else play(s, note, d % NUM_SLOTS, d / NUM_SLOTS, vel, 0);   /* pads 9-16: the same chords an octave up */
+}
+
+/* ONE CHORD: the sounding chord's key was let go; the newest key still held whose chord a later one ended plays again
+ * (last-note priority, as on a mono synth) */
+static void fall_back(inst_t *s) {
+    int best = -1;
+    for (int n = 0; n < 128; n++)
+        if (s->route[n] == RT_CHORD && !s->held[n].active && (best < 0 || s->press_at[n] > s->press_at[best])) best = n;
+    if (best >= 0) chord_on(s, best, s->in_vel[best]);
+}
+
 /* an input note let go: undo what its note-on did */
 static void route_off(inst_t *s, int note) {
     int r = s->route[note];
@@ -726,8 +767,25 @@ static void route_off(inst_t *s, int note) {
     else if (r >= RT_BUTTON) button(s, r - RT_BUTTON, 0);
     else if (r == RT_CHORD) {
         if (s->p[P_LATCH] && s->held[note].active) s->held[note].latched = 1;
-        else release(s, note);   /* a no-op if a newer chord already ended it (LATCH) */
+        else {
+            int was = s->held[note].active;
+            release(s, note);   /* a no-op if a newer chord already ended it (LATCH, ONE CHORD) */
+            if (was && s->p[P_ONE_CHORD] && !s->p[P_LATCH]) fall_back(s);
+        }
     }
+}
+
+/* PAD 1 NOTE LEARN: this note-on is pad 1 from now on. It plays nothing itself; the chord line says what was set. */
+static void learn_pad(inst_t *s, int note) {
+    int base = clampi(note, PDEF[P_PAD_BASE].min, PDEF[P_PAD_BASE].max);
+    if (base != s->p[P_PAD_BASE]) {
+        s->p[P_PAD_BASE] = base;
+        reset_input(s);   /* as a PAD 1 NOTE change from the screen does */
+        s->learned = 1;
+    }
+    int w = 1 - atomic_load(&s->text_idx);
+    snprintf(s->text[w], sizeof s->text[0], "PAD 1 NOTE = %d: PADS ARE %d-%d", base, base, base + 2 * NUM_SLOTS - 1);
+    atomic_store(&s->text_idx, w);
 }
 
 static void destroy(void *inst) {
@@ -757,11 +815,13 @@ static void midi(void *inst, const uint8_t *msg, int len) {
         return;
     }
     if (!on) { route_off(s, note); return; }
+    if (atomic_exchange(&s->learn, 0)) { learn_pad(s, note); return; }
     /* what this note will do, from the settings now; its note-off follows the same route */
-    int d = note - s->p[P_PAD_BASE], r;
-    if (s->p[P_INPUT] == IN_KEYS && s->p[P_SPLIT] && note >= s->p[P_SPLIT_NOTE]) r = RT_THRU;   /* a melody over the chords */
-    else if (s->p[P_INPUT] == IN_BUTTONS && s->p[P_PAD_BTNS] && d >= 0 && d < NUM_SLOTS) r = RT_BUTTON + d;
-    else if (s->p[P_INPUT] == IN_PADS && (d < 0 || d >= 2 * NUM_SLOTS)) {   /* not a pad: changes nothing, but says so */
+    int d = note - s->p[P_PAD_BASE], r, in = s->p[P_INPUT];
+    int keys = in == IN_KEYS || (in == IN_PADS_KEYS && !in_pads(s, note));   /* played as a key */
+    if (keys && s->p[P_SPLIT] && note >= s->p[P_SPLIT_NOTE]) r = RT_THRU;   /* a melody over the chords */
+    else if (in == IN_BUTTONS && s->p[P_PAD_BTNS] && d >= 0 && d < NUM_SLOTS) r = RT_BUTTON + d;
+    else if (in == IN_PADS && !in_pads(s, note)) {   /* not a pad: changes nothing, but says so */
         int w = 1 - atomic_load(&s->text_idx), b = s->p[P_PAD_BASE];
         snprintf(s->text[w], sizeof s->text[0], "NOTE %d IS NOT A PAD %d-%d: SET PAD 1 NOTE", note, b, b + 2 * NUM_SLOTS - 1);
         atomic_store(&s->text_idx, w);
@@ -776,21 +836,20 @@ static void midi(void *inst, const uint8_t *msg, int len) {
     if (r == RT_THRU) { thru_note(s, note, vel); return; }
     if (r >= RT_BUTTON) { button(s, r - RT_BUTTON, 1); return; }
     s->in_ch = msg[0] & 15;
-    /* LATCH: a new chord ends every other one, latched or still held (legato chord changes) */
-    if (s->p[P_LATCH]) { for (int id = 0; id < NUM_IDS; id++) if (id != note) release(s, id); }
+    s->press_at[note] = ++s->press_n;
+    s->in_vel[note] = (unsigned char)vel;
+    if (s->held[note].active && s->held[note].latched) {   /* the key or pad holding the latched chord: it stops */
+        release(s, note);
+        int w = 1 - atomic_load(&s->text_idx);
+        snprintf(s->text[w], sizeof s->text[0], "STOPPED");
+        atomic_store(&s->text_idx, w);
+        return;
+    }
+    /* LATCH: a new chord ends every other one, latched or still held (legato chord changes); ONE CHORD the same,
+     * though a key still held comes back when this one is let go (fall_back) */
+    if (s->p[P_LATCH] || s->p[P_ONE_CHORD]) { for (int id = 0; id < NUM_IDS; id++) if (id != note) release(s, id); }
     else release_latched(s, -1);
-    if (s->p[P_INPUT] == IN_BUTTONS) {
-        held_t *h = &s->held[note];
-        h->root_kind = s->p[P_PAD_BTNS] && d >= NUM_SLOTS && d < 2 * NUM_SLOTS ? 2 : 1;
-        h->root = h->root_kind == 2 ? d - NUM_SLOTS : note;
-        button_play(s, note, vel, 0);
-        return;
-    }
-    if (s->p[P_INPUT] == IN_KEYS) {
-        play_key(s, note, vel);
-        return;
-    }
-    play(s, note, d % NUM_SLOTS, d / NUM_SLOTS, vel, 0);   /* pads 9-16: the same chords an octave up */
+    chord_on(s, note, vel);
 }
 
 static void render(void *inst, int16_t *out, int frames) {
@@ -821,7 +880,7 @@ static void render(void *inst, int16_t *out, int frames) {
     check_clash(s);
     s->now += frames;
     memset(out, 0, frames * 2 * sizeof *out);
-    if (!s->p[P_SOUND]) { synth_all_off(&s->synth); return; }
+    if (!synth_on(s)) { synth_all_off(&s->synth); return; }
     for (int done = 0; done < frames;) {
         int n = frames - done > 128 ? 128 : frames - done;
         memset(s->mix, 0, sizeof s->mix);
@@ -855,7 +914,12 @@ static int slot_index(const char *key, const char *suffix) {
 static void set_param(void *inst, const char *key, const char *val);
 
 static void load_state(inst_t *s, const char *st) {
-    char buf[2048], *save = NULL;
+    char buf[2048], *save = NULL, k[32];
+    /* saved before the param existed: as it played. An empty state (the Default preset's chunk) keeps the defaults. */
+    for (unsigned a = 0; strchr(st, '=') && a < sizeof ADDED / sizeof ADDED[0]; a++) {
+        snprintf(k, sizeof k, "%s=", PDEF[ADDED[a].p].key);
+        if (!strstr(st, k)) s->p[ADDED[a].p] = ADDED[a].legacy;
+    }
     snprintf(buf, sizeof buf, "%s", st);
     for (char *kv = strtok_r(buf, ";", &save); kv; kv = strtok_r(NULL, ";", &save)) {
         char *eq = strchr(kv, '=');
@@ -874,7 +938,7 @@ static void set_param(void *inst, const char *key, const char *val) {
         s->p[i] = clampi((int)lround(atof(val)), PDEF[i].min, PDEF[i].max);
         /* SPLIT POINT only matters with the split on in KEYS (it is on a Q-Link: a brush elsewhere must end nothing) */
         if (s->p[i] != was && (i == P_INPUT || i == P_PAD_BTNS || i == P_PAD_BASE || i == P_SPLIT ||
-                               (i == P_SPLIT_NOTE && s->p[P_SPLIT] && s->p[P_INPUT] == IN_KEYS)))
+                               (i == P_SPLIT_NOTE && s->p[P_SPLIT] && (s->p[P_INPUT] == IN_KEYS || s->p[P_INPUT] == IN_PADS_KEYS))))
             atomic_fetch_or(&s->taps, 1u << TAP_RESET);   /* the audio thread ends what the keys hold (reset_input) */
         if (s->p[i] != was && (i == P_CTYPE || i == P_X6 || i == P_XM7 || i == P_XMAJ7 || i == P_X9 || i == P_EXT))
             atomic_fetch_or(&s->taps, 1u << TAP_RECHORD);   /* the audio thread re-chords the held button roots */
@@ -888,6 +952,14 @@ static void set_param(void *inst, const char *key, const char *val) {
     else if (!strcmp(key, "edit_qual")) s->p[P_CQUAL + s->p[P_EDIT]] = clampi((int)lround(atof(val)), 0, quality_count() - 1);
     else if (!strcmp(key, "copy")) { if (atof(val) > 0.5) copy_chords(s); }
     else if (!strcmp(key, "panic")) { if (atof(val) > 0.5) atomic_fetch_or(&s->taps, 1u << TAP_PANIC); }
+    else if (!strcmp(key, "pad_learn")) {   /* the next note-on sets PAD 1 NOTE (midi(), learn_pad()) */
+        if (atof(val) > 0.5) {
+            atomic_store(&s->learn, 1);
+            int w = 1 - atomic_load(&s->text_idx);
+            snprintf(s->text[w], sizeof s->text[0], "LEARN: PLAY PAD 1 NOW");
+            atomic_store(&s->text_idx, w);
+        }
+    }
     else if (!strcmp(key, "state")) load_state(s, val);
     else if (!strcmp(key, "lfo_bpm")) s->bpm = (float)atof(val);   /* the host tempo (vst.json HAS_LFO_BPM) */
     else if (!strcmp(key, "transport")) { if (atof(val) < 0.5) atomic_fetch_or(&s->taps, 1u << TAP_STOP); }   /* HAS_TRANSPORT */
@@ -958,7 +1030,7 @@ static int get_param(void *inst, const char *key, char *buf, int len) {
         if (s->p[P_BASS_CH] == s->in_ch + 1) return snprintf(buf, len, "%d = KEYS' CH", s->p[P_BASS_CH]) + 1;
         return snprintf(buf, len, "%d", s->p[P_BASS_CH]) + 1;
     }
-    if (!strcmp(key, "panic")) return snprintf(buf, len, "0") + 1;
+    if (!strcmp(key, "panic") || !strcmp(key, "pad_learn")) return snprintf(buf, len, "0") + 1;
     if (!strcmp(key, "output")) {   /* where the chords go (PLAY tab); the wrapper shows up to 47 characters */
         int ch = clampi(s->p[P_CHANNEL], 1, 16);
         if (s->echo_clash)
@@ -967,6 +1039,7 @@ static int get_param(void *inst, const char *key, char *buf, int len) {
                                                                        : "SILENT: NO MIDI PORT, PREVIEW SYNTH OFF") + 1;
         /* our notes came back as input: MPC has the port enabled (Preferences > MIDI). No echo says nothing (the
          * track's input may just not include the port), so only the good news shows. */
+        if (s->p[P_SOUND] && !synth_on(s)) return snprintf(buf, len, "MIDI OUT CH %d, PORT ON (PREVIEW AUTO OFF)", ch) + 1;
         if (s->p[P_SOUND]) return snprintf(buf, len, "PREVIEW SYNTH + MIDI OUT CH %d%s", ch, s->echo_seen ? " (PORT ON)" : "") + 1;
         return snprintf(buf, len, "MIDI OUT CH %d%s (PREVIEW SYNTH OFF)", ch, s->echo_seen ? ", PORT ON" : " ONLY") + 1;
     }
@@ -993,6 +1066,16 @@ static void song_pos(void *inst, double ppq, double bpm, int playing, int frames
     s->pos_play = playing;
     s->pos_frame = s->now;
     if (bpm >= 20 && bpm <= 400) s->bpm = (float)bpm;   /* the free clock keeps the last tempo after a stop */
+}
+
+/* engine.h: parameters the engine set itself, reported to the host so the screen follows (a PAD 1 NOTE learn).
+ * Called by the wrapper once per host block under the engine lock. */
+int mpc_engine_changed(void *inst, char *key, int len) {
+    inst_t *s = inst;
+    if (!s->learned) return 0;
+    s->learned = 0;
+    snprintf(key, len, "pad_base");
+    return 1;
 }
 
 static const mpc_engine_t ENGINE = {create, destroy, midi, set_param, get_param, render, NULL, song_pos};

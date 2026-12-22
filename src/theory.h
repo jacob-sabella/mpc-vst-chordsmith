@@ -86,7 +86,7 @@ typedef struct {
     int inversion;   /* 0..3, wraps by chord size */
     int octave;      /* -2..+2 around C3..C4 */
     int bass;        /* add the root an octave below the chord */
-    int voice_lead;  /* pick the inversion/octave nearest prev (ignores inversion) */
+    int voice_lead;  /* pick the inversion/octave nearest prev (ignores inversion); without bass the root stays lowest */
 } voice_opts_t;
 
 /* Voice c; prev (may be NULL or empty) is the last chord played, for voice leading. */

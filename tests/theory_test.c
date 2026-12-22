@@ -328,7 +328,7 @@ static void test_engine(void) {
     /* two held chords sharing notes: C (C3 E3 G3) and Em at -1 oct... use triads C and Am, both at C3:
      * Am = A2 C3 E3 via the octave setting, so C3 and E3 are shared. Releasing C must not cut them. */
     ev_n = 0;
-    e->set_param(s, "extension", "0");
+    e->set_param(s, "extension", "0"); e->set_param(s, "one_chord", "0");   /* both chords held at once */
     send(e, s, 0x90, 36, 100); run(e, s, 1);                 /* C: 48 52 55 */
     e->set_param(s, "octave", "1");
     send(e, s, 0x90, 41, 100); run(e, s, 1);                 /* Am one octave down: 45 48 52 */
@@ -338,7 +338,7 @@ static void test_engine(void) {
     for (int i = before; i < ev_n; i++) if (ev[i][2] == 0) { if (ev[i][1] == 48 || ev[i][1] == 52) cut++; else others++; }
     CHECK(cut == 0 && others == 1, "releasing C kept the shared notes (cut %d, released %d)", cut, others);
     send(e, s, 0x80, 41, 0); run(e, s, 1);
-    e->set_param(s, "extension", "1"); e->set_param(s, "octave", "2");
+    e->set_param(s, "extension", "1"); e->set_param(s, "octave", "2"); e->set_param(s, "one_chord", "1");
 
     /* keys input, White Keys: D4 -> Dm7 at D3; the black key above it (D#4) -> Dm9, the same chord with more colour */
     ev_n = 0;
@@ -480,7 +480,9 @@ static void test_engine(void) {
     e->get_param(s4, "slot_3", buf, sizeof buf); CHECK(!strncmp(buf, "E  ", 3), "keys: tiles show the key letter (%s)", buf);
     ev_n = 0;
     send(e, s4, 0x90, 64, 100); run(e, s4, 1);
-    CHECK(ons() == 3 && find_on(63) >= 0, "white key E plays custom chord 3 (%d on)", ons());
+    pcs = 0;
+    for (int i = 0; i < ev_n; i++) if (ev[i][2]) pcs |= 1 << (ev[i][1] % 12);
+    CHECK(ons() == 3 && pcs == ((1 << 3) | (1 << 7) | (1 << 10)) && ev[0][1] % 12 == 3, "white key E plays custom chord 3, D# in the bass (%d on)", ons());
     send(e, s4, 0x80, 64, 0); run(e, s4, 1);
     e->set_param(s4, "input", "0");
     /* COPY: from the set that showed last */
@@ -771,6 +773,7 @@ static void test_routing(void) {
     char buf[256];
     void *s = e->create(NULL);
     e->set_param(s, "voice_lead", "0"); e->set_param(s, "extension", "0");   /* triads */
+    e->set_param(s, "one_chord", "0");   /* several roots held at once */
     run(e, s, 200);
 
     /* BUTTONS + LATCH: MIN (pad 6) + root I (pad 9), let go of the root, then MIN: still Cm, nothing new sent */
@@ -1383,7 +1386,8 @@ static void test_screen(void) {
     e->set_param(s, "slot_2", "0"); e->set_param(s, "slot_3", "1"); run(e, s, 1);
     CHECK(ons() == 0, "tile values during the quiet time play nothing (%d)", ons());
 
-    /* an ignored note says why; a pad note plays and the line goes back to the chord */
+    /* an ignored note says why (PLAY FROM = PADS); a pad note plays and the line goes back to the chord */
+    e->set_param(s, "input", "0");
     run(e, s, 200);
     ev_n = 0;
     send(e, s, 0x90, 72, 100); run(e, s, 1);
@@ -1449,7 +1453,9 @@ static void test_screen(void) {
     e->get_param(s, "status", b2, sizeof b2); CHECK(!strcmp(b2, "BASS CH = KEYS: CHANGE"), "bass clash status '%s'", b2);
     check_readouts(e, s, "bass clash");
     e->set_param(s, "bass_ch", "3");
-    e->get_param(s, "output", b2, sizeof b2); CHECK(!strcmp(b2, "PREVIEW SYNTH + MIDI OUT CH 2 (PORT ON)"), "BASS CH change clears it, port on '%s'", b2);
+    e->get_param(s, "output", b2, sizeof b2); CHECK(!strcmp(b2, "MIDI OUT CH 2, PORT ON (PREVIEW AUTO OFF)"), "BASS CH change clears it, port on, AUTO muted the synth '%s'", b2);
+    e->set_param(s, "sound_auto", "0");
+    e->get_param(s, "output", b2, sizeof b2); CHECK(!strcmp(b2, "PREVIEW SYNTH + MIDI OUT CH 2 (PORT ON)"), "AUTO OFF off: synth and port '%s'", b2);
     e->get_param(s, "bass_ch_name", b2, sizeof b2); CHECK(!strcmp(b2, "3"), "bass channel '%s'", b2);
     e->set_param(s, "sound", "0");
     e->get_param(s, "output", b2, sizeof b2); CHECK(!strcmp(b2, "MIDI OUT CH 2, PORT ON (PREVIEW SYNTH OFF)"), "port on, synth off '%s'", b2);
@@ -1555,6 +1561,187 @@ static void test_theory_engine(void) {
     e->destroy(s);
 }
 
+/* Batch F: the defaults and modes that remove setup traps */
+static int lowest_on(int from) { int lo = 999; for (int i = from; i < ev_n; i++) if (ev[i][2] && ev[i][1] < lo) lo = ev[i][1]; return lo; }
+static long peak_of(const mpc_engine_t *e, void *s, int blocks) {
+    long peak = 0;
+    while (blocks--) { e->render(s, blk, 128); for (int i = 0; i < 256; i++) if (labs(blk[i]) > peak) peak = labs(blk[i]); }
+    return peak;
+}
+static void test_setup_traps(void) {
+    const mpc_engine_t *e = mpc_engine();
+    char buf[2048], b2[256];
+    seq_out_set_sink(sink);
+
+    /* the theory: VOICE LEAD without BASS keeps the root lowest, the first chord too; with BASS as before */
+    voice_opts_t o = {VOICE_CLOSE, 2, 0, 0, 1};   /* INVERSION 2ND is ignored by voice leading */
+    voicing_t v, prev = {0};
+    chord_t c;
+    for (int i = 0; i < 64; i++) {
+        diatonic_chord(0, SCALE_MAJOR, (i * 5) % 7, i % 2 ? EXT_7TH : EXT_9TH, &c);
+        voice_chord(&c, &o, &prev, &v);
+        CHECK(v.n == c.n && v.note[0] % 12 == c.root, "voice-led %d: root %d lowest (%d), all %d notes", i, c.root, v.note[0], v.n);
+        for (int k = 0; k < v.n; k++) CHECK(v.note[k] >= 30 && v.note[k] <= 90, "voice leading drifted: %d", v.note[k]);
+        CHECK(v.note[0] >= 40 && v.note[0] <= 59, "the root stays in E2..B3 (%d)", v.note[0]);
+        if (prev.n) CHECK(abs(v.note[0] - prev.note[0]) <= 9, "the root moves little (%d -> %d)", prev.note[0], v.note[0]);
+        prev = v;
+    }
+    o.bass = 1;
+    diatonic_chord(0, SCALE_MAJOR, 5, EXT_7TH, &c);
+    voice_chord(&c, &o, &prev, &v);
+    CHECK(v.note[0] % 12 == 9 && v.n == 5, "with BASS NOTE: the added bass is the root (%d, %d notes)", v.note[0], v.n);
+
+    /* fresh defaults: PLAY FROM = PADS+KEYS, ONE CHORD on, PREVIEW AUTO OFF on */
+    void *s = e->create(NULL);
+    e->get_param(s, "input", b2, sizeof b2); CHECK(!strcmp(b2, "3"), "default PLAY FROM = PADS+KEYS (%s)", b2);
+    e->get_param(s, "one_chord", b2, sizeof b2); CHECK(!strcmp(b2, "1"), "default ONE CHORD on (%s)", b2);
+    e->get_param(s, "sound_auto", b2, sizeof b2); CHECK(!strcmp(b2, "1"), "default PREVIEW AUTO OFF on (%s)", b2);
+    run(e, s, 200);
+
+    /* default voicing (7TH, VOICE LEAD on): Am7 after C has A at the bottom, not C (C6) */
+    ev_n = 0;
+    send(e, s, 0x90, 36, 100); run(e, s, 1); send(e, s, 0x80, 36, 0); run(e, s, 1);
+    int at = ev_n;
+    send(e, s, 0x90, 41, 100); run(e, s, 1);
+    CHECK(lowest_on(at) % 12 == 9, "default Am7 has its root in the bass (lowest %d)", lowest_on(at));
+    send(e, s, 0x80, 41, 0); run(e, s, 1);
+    at = ev_n;
+    send(e, s, 0x90, 39, 100); run(e, s, 1);
+    CHECK(lowest_on(at) % 12 == 5, "then Fmaj7 has F in the bass (lowest %d)", lowest_on(at));
+    send(e, s, 0x80, 39, 0); run(e, s, 1);
+
+    /* PADS+KEYS: note 36 plays pad 1, note 64 (E4) the white key E: chord 3; note 72 is a key, not ignored */
+    e->set_param(s, "extension", "0");
+    ev_n = 0;
+    send(e, s, 0x90, 36, 100); run(e, s, 1);
+    e->get_param(s, "slot_1_on", b2, sizeof b2);
+    CHECK(sounding_pcs() == PCS3(0, 4, 7) && !strcmp(b2, "1"), "PADS+KEYS: 36 plays pad 1, C (pcs %x, lit %s)", sounding_pcs(), b2);
+    send(e, s, 0x80, 36, 0); run(e, s, 1);
+    ev_n = 0;
+    send(e, s, 0x90, 64, 100); run(e, s, 1);
+    e->get_param(s, "chord", b2, sizeof b2);
+    CHECK(sounding_pcs() == PCS3(4, 7, 11) && !strncmp(b2, "Em  ", 4), "PADS+KEYS: 64 plays key E, Em '%s'", b2);
+    send(e, s, 0x80, 64, 0); run(e, s, 1);
+    ev_n = 0;
+    send(e, s, 0x90, 72, 100); run(e, s, 1);
+    CHECK(sounding_pcs() == PCS3(0, 4, 7), "PADS+KEYS: 72 is the key C, not an ignored pad (pcs %x)", sounding_pcs());
+    send(e, s, 0x80, 72, 0); run(e, s, 1);
+    CHECK(sounding() == 0, "all up (%d)", sounding());
+    /* the split applies to the keys: 72 passes through, a pad still plays its chord */
+    e->set_param(s, "split", "1"); run(e, s, 1);
+    ev_n = 0;
+    send(e, s, 0x90, 72, 100); send(e, s, 0x90, 36, 100); run(e, s, 1);
+    CHECK(find_on(72) >= 0 && sounding() == 4, "PADS+KEYS + SPLIT: 72 thru, 36 still pad 1 (%d sounding)", sounding());
+    send(e, s, 0x80, 72, 0); send(e, s, 0x80, 36, 0); run(e, s, 1);
+    CHECK(sounding() == 0, "split notes let go (%d)", sounding());
+    e->set_param(s, "split", "0"); run(e, s, 1);
+
+    /* ONE CHORD: overlapping keys leave only the newest chord; letting it go brings back the one still held */
+    ev_n = 0;
+    send(e, s, 0x90, 60, 100); run(e, s, 1);                   /* C */
+    send(e, s, 0x90, 62, 90); run(e, s, 1);                    /* Dm over it */
+    CHECK(sounding_pcs() == PCS3(2, 5, 9) && sounding() == 3, "ONE CHORD: only Dm sounds (pcs %x, %d)", sounding_pcs(), sounding());
+    send(e, s, 0x90, 65, 80); run(e, s, 1);                    /* F over both */
+    CHECK(sounding_pcs() == PCS3(5, 9, 0) && sounding() == 3, "ONE CHORD: only F (pcs %x)", sounding_pcs());
+    send(e, s, 0x80, 65, 0); run(e, s, 1);
+    CHECK(sounding_pcs() == PCS3(2, 5, 9), "F let go: back to Dm, the newest still held (pcs %x)", sounding_pcs());
+    send(e, s, 0x80, 60, 0); run(e, s, 1);
+    CHECK(sounding_pcs() == PCS3(2, 5, 9), "C let go while Dm sounds: nothing changes (pcs %x)", sounding_pcs());
+    send(e, s, 0x80, 62, 0); run(e, s, 1);
+    CHECK(sounding() == 0, "all let go: silence (%d)", sounding());
+    /* ONE CHORD off: both sound (as before) */
+    e->set_param(s, "one_chord", "0");
+    ev_n = 0;
+    send(e, s, 0x90, 60, 100); send(e, s, 0x90, 62, 100); run(e, s, 1);
+    CHECK(sounding() == 6, "ONE CHORD off: C and Dm together (%d)", sounding());
+    send(e, s, 0x80, 60, 0); send(e, s, 0x80, 62, 0); run(e, s, 1);
+    CHECK(sounding() == 0, "and both end (%d)", sounding());
+    e->set_param(s, "one_chord", "1");
+
+    /* LATCH: pressing the latched chord's pad again stops it; the next press plays it again */
+    e->set_param(s, "latch", "1"); run(e, s, 1);
+    ev_n = 0;
+    send(e, s, 0x90, 36, 100); run(e, s, 1); send(e, s, 0x80, 36, 0); run(e, s, 5);
+    CHECK(sounding() == 3, "latched C (%d)", sounding());
+    send(e, s, 0x90, 36, 100); run(e, s, 1);
+    e->get_param(s, "chord", b2, sizeof b2);
+    CHECK(sounding() == 0 && !strcmp(b2, "STOPPED"), "re-pressing the latched pad stops it (%d, '%s')", sounding(), b2);
+    send(e, s, 0x80, 36, 0); run(e, s, 5);
+    CHECK(sounding() == 0, "and its release plays nothing (%d)", sounding());
+    send(e, s, 0x90, 36, 100); run(e, s, 1); send(e, s, 0x80, 36, 0); run(e, s, 1);
+    CHECK(sounding() == 3, "the next press latches it again (%d)", sounding());
+    /* a latched key, another key, back to the first: that one plays (it wasn't the latched one any more) */
+    send(e, s, 0x90, 62, 100); run(e, s, 1); send(e, s, 0x80, 62, 0); run(e, s, 1);
+    send(e, s, 0x90, 36, 100); run(e, s, 1); send(e, s, 0x80, 36, 0); run(e, s, 1);
+    CHECK(sounding_pcs() == PCS3(0, 4, 7), "C after a latched Dm plays (pcs %x)", sounding_pcs());
+    e->set_param(s, "latch", "0"); run(e, s, 1);
+    CHECK(sounding() == 0, "LATCH off ends it (%d)", sounding());
+
+    /* PAD 1 NOTE LEARN: the next note sets it, plays nothing, and is reported to the host once */
+    e->set_param(s, "pad_learn", "1");
+    e->get_param(s, "chord", b2, sizeof b2); CHECK(!strcmp(b2, "LEARN: PLAY PAD 1 NOW"), "learn armed '%s'", b2);
+    ev_n = 0;
+    send(e, s, 0x90, 72, 100); run(e, s, 1);
+    e->get_param(s, "pad_base", b2, sizeof b2);
+    CHECK(ev_n == 0 && !strcmp(b2, "72"), "learn: note 72 sets PAD 1 NOTE (%s), plays nothing (%d)", b2, ev_n);
+    e->get_param(s, "chord", b2, sizeof b2); CHECK(!strcmp(b2, "PAD 1 NOTE = 72: PADS ARE 72-87"), "learn says '%s'", b2);
+    char key[64] = "";
+    CHECK(mpc_engine_changed(s, key, sizeof key) == 1 && !strcmp(key, "pad_base"), "learn reported to the host (%s)", key);
+    CHECK(mpc_engine_changed(s, key, sizeof key) == 0, "once");
+    send(e, s, 0x80, 72, 0); run(e, s, 1);
+    CHECK(ev_n == 0, "the learning note's release sends nothing (%d)", ev_n);
+    send(e, s, 0x90, 72, 100); run(e, s, 1);
+    e->get_param(s, "slot_1_on", b2, sizeof b2);
+    CHECK(sounding_pcs() == PCS3(0, 4, 7) && !strcmp(b2, "1"), "72 is pad 1 now (pcs %x)", sounding_pcs());
+    send(e, s, 0x90, 36, 100); run(e, s, 1);
+    CHECK(sounding_pcs() == PCS3(0, 4, 7) && sounding() == 3, "36 is a key now: C, which ONE CHORD swaps in (%d)", sounding());
+    send(e, s, 0x80, 72, 0); send(e, s, 0x80, 36, 0); run(e, s, 1);
+    CHECK(sounding() == 0, "all up (%d)", sounding());
+    e->set_param(s, "pad_learn", "1");
+    send(e, s, 0x90, 72, 100); run(e, s, 1);
+    CHECK(mpc_engine_changed(s, key, sizeof key) == 0, "learning the same note reports nothing");
+    send(e, s, 0x80, 72, 0); run(e, s, 1);
+    e->destroy(s);
+
+    /* PREVIEW AUTO OFF: the synth plays until our notes come back, then goes quiet; ALL NOTES OFF doesn't bring it back */
+    s = e->create(NULL);
+    run(e, s, 200);
+    send(e, s, 0x90, 36, 100);
+    CHECK(peak_of(e, s, 20) > 1000, "preview synth plays before any echo");
+    send(e, s, 0x91, 48, 100);   /* the echo of C3 on channel 2 */
+    CHECK(peak_of(e, s, 4) == 0, "an echo mutes it at once");
+    e->get_param(s, "output", b2, sizeof b2); CHECK(!strcmp(b2, "MIDI OUT CH 2, PORT ON (PREVIEW AUTO OFF)"), "output says so '%s'", b2);
+    send(e, s, 0x80, 36, 0); run(e, s, 1);
+    e->set_param(s, "panic", "1"); run(e, s, 1);
+    send(e, s, 0x90, 37, 100);
+    CHECK(peak_of(e, s, 20) == 0, "still muted after ALL NOTES OFF");
+    e->set_param(s, "sound_auto", "0");
+    send(e, s, 0x90, 38, 100);
+    CHECK(peak_of(e, s, 20) > 1000, "AUTO OFF off: the synth plays again");
+    send(e, s, 0x80, 37, 0); send(e, s, 0x80, 38, 0); run(e, s, 1);
+
+    /* old projects: a state without one_chord/sound_auto loads them off (as it played); a new state keeps them */
+    void *s2 = e->create(NULL);
+    e->set_param(s2, "state", "key=0;input=0;sound=1;latch=0;");
+    e->get_param(s2, "one_chord", b2, sizeof b2); CHECK(!strcmp(b2, "0"), "old state: ONE CHORD off (%s)", b2);
+    e->get_param(s2, "sound_auto", b2, sizeof b2); CHECK(!strcmp(b2, "0"), "old state: AUTO OFF off (%s)", b2);
+    e->get_param(s2, "input", b2, sizeof b2); CHECK(!strcmp(b2, "0"), "old state keeps PADS (%s)", b2);
+    void *s3 = e->create(NULL);
+    e->set_param(s3, "state", "");   /* the Default preset: an empty chunk */
+    e->get_param(s3, "one_chord", b2, sizeof b2); CHECK(!strcmp(b2, "1"), "empty state (Default preset) keeps ONE CHORD on (%s)", b2);
+    e->get_param(s3, "sound_auto", b2, sizeof b2); CHECK(!strcmp(b2, "1"), "empty state keeps AUTO OFF on (%s)", b2);
+    e->destroy(s3);
+    e->set_param(s, "sound_auto", "1");
+    e->get_param(s, "state", buf, sizeof buf);
+    CHECK(strstr(buf, "one_chord=1;") && strstr(buf, "sound_auto=1;") && strstr(buf, "input=3;"), "state saves the new params");
+    e->set_param(s2, "state", buf);
+    e->get_param(s2, "one_chord", b2, sizeof b2); CHECK(!strcmp(b2, "1"), "new state: ONE CHORD on (%s)", b2);
+    e->get_param(s2, "input", b2, sizeof b2); CHECK(!strcmp(b2, "3"), "new state: PADS+KEYS (%s)", b2);
+    check_readouts(e, s, "batch F");
+    e->destroy(s2);
+    e->destroy(s);
+}
+
 int main(void) {
 #ifdef HAVE_ALSA
     CHECK(sizeof(snd_seq_event_t) == 28, "snd_seq_event_t is %zu bytes", sizeof(snd_seq_event_t));
@@ -1573,6 +1760,7 @@ int main(void) {
     test_screen();
     test_theory_engine();
     test_synth_load();
+    test_setup_traps();
     printf("%s\n", fails ? "FAILED" : "PASSED");
     return fails ? 1 : 0;
 }
