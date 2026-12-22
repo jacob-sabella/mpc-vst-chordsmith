@@ -90,6 +90,7 @@ from a script: [docs/chordsmith.mp4](docs/chordsmith.mp4) (two minutes, with cap
   doesn't bring it back. Turn AUTO OFF off to keep hearing it, or PREVIEW SYNTH off to never hear it. The SETUP Q-Links are the preview synth, its level, KEY MAP and SPLIT POINT; PAD 1 NOTE and
   the MIDI channel are only on their steppers, so a brushed knob can't move them. PLAY FROM = KEYS plays chords from the MPC's keybed (MPC Key 37/61) or any MIDI keyboard on
   the track; MPCs without keys just leave it on PADS. Two key maps:
+  - **WHITE 1-8**: as WHITE KEYS, except C4 (note 72, the C above the C3 octave) plays chord 8.
   - **WHITE KEYS**: C-B play chords 1-7 of whatever is loaded (scale or set), in any octave. Chord 8 has no
     key here (every C is chord 1); it is on pad 8 with PLAY FROM = PADS+KEYS.
     Each black key plays the chord to its left with more colour: a triad gets its 7th, a 7th or 6th chord
@@ -138,8 +139,12 @@ block. A note-on it refuses is lost; the status line then reads `MIDI OUT: n LOS
 
 PAD 1 NOTE has to match the notes your pads send. MPC's pad modes (a scale layout, for example) send other
 notes, so set the track's pads to plain chromatic notes from PAD 1 NOTE (36 = C1 by default) for PADS and
-the pad buttons, or press LEARN on SETUP and hit pad 1: the note it sends becomes PAD 1 NOTE (the pads after it
-still have to send the 15 notes above it).
+the pad buttons, or press LEARN on SETUP and hit the pads in order, 1, 2, 3 and on. If pad 2 is one note above pad 1 the pads
+are chromatic and LEARN stops there. Otherwise (a scale pad layout) it learns every pad you hit, up to 16, and stops
+3 seconds after the last one or when you press LEARN again. A key whose note is a learned pad plays the pad.
+
+If Chordsmith's own notes ever come back into it as keys faster than anyone plays, it stops everything for a
+second and the bottom line reads `MIDI LOOP STOPPED: CHECK THE TRACK'S MIDI INPUT`.
 
 ### Changes in behaviour for projects saved by earlier releases
 

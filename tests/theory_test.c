@@ -1793,19 +1793,20 @@ static void test_setup_traps(void) {
     e->set_param(s, "latch", "0"); run(e, s, 1);
     CHECK(sounding() == 0, "LATCH off ends it (%d)", sounding());
 
-    /* PAD 1 NOTE LEARN: the next note sets it, plays nothing, and is reported to the host once */
+    /* LEARN: hit pads in order. Pad 2 a note above pad 1 = chromatic: done, PAD 1 NOTE set, reported to the host once */
     e->set_param(s, "pad_learn", "1");
-    e->get_param(s, "chord", b2, sizeof b2); CHECK(!strcmp(b2, "LEARN: PLAY PAD 1 NOW"), "learn armed '%s'", b2);
+    e->get_param(s, "chord", b2, sizeof b2); CHECK(!strcmp(b2, "LEARN: HIT PADS 1, 2, 3... IN ORDER"), "learn armed '%s'", b2);
     ev_n = 0;
     send(e, s, 0x90, 72, 100); run(e, s, 1);
+    e->get_param(s, "chord", b2, sizeof b2); CHECK(!strcmp(b2, "PAD 1 = 72: NOW PAD 2 (OR WAIT)"), "learn pad 1 '%s'", b2);
+    send(e, s, 0x80, 72, 0); send(e, s, 0x90, 73, 100); run(e, s, 1); send(e, s, 0x80, 73, 0); run(e, s, 1);
     e->get_param(s, "pad_base", b2, sizeof b2);
-    CHECK(ev_n == 0 && !strcmp(b2, "72"), "learn: note 72 sets PAD 1 NOTE (%s), plays nothing (%d)", b2, ev_n);
+    CHECK(ev_n == 0 && !strcmp(b2, "72"), "learn: 72, 73 set PAD 1 NOTE (%s), play nothing (%d)", b2, ev_n);
     e->get_param(s, "chord", b2, sizeof b2); CHECK(!strcmp(b2, "PAD 1 NOTE = 72 C4: PADS ARE 72-87"), "learn says '%s'", b2);
     char key[64] = "";
     CHECK(mpc_engine_changed(s, key, sizeof key) == 1 && !strcmp(key, "pad_base"), "learn reported to the host (%s)", key);
     CHECK(mpc_engine_changed(s, key, sizeof key) == 0, "once");
-    send(e, s, 0x80, 72, 0); run(e, s, 1);
-    CHECK(ev_n == 0, "the learning note's release sends nothing (%d)", ev_n);
+    e->get_param(s, "state", buf, sizeof buf); CHECK(!strstr(buf, "pad_note_"), "chromatic: no pad table in the state");
     send(e, s, 0x90, 72, 100); run(e, s, 1);
     e->get_param(s, "slot_1_on", b2, sizeof b2);
     CHECK(sounding_pcs() == PCS3(0, 4, 7) && !strcmp(b2, "1"), "72 is pad 1 now (pcs %x)", sounding_pcs());
@@ -1813,9 +1814,83 @@ static void test_setup_traps(void) {
     CHECK(sounding_pcs() == PCS3(0, 4, 7) && sounding() == 3, "36 is a key now: C, which ONE CHORD swaps in (%d)", sounding());
     send(e, s, 0x80, 72, 0); send(e, s, 0x80, 36, 0); run(e, s, 1);
     CHECK(sounding() == 0, "all up (%d)", sounding());
+    /* pad 1 alone, then the timeout: chromatic from it; the same note again reports nothing */
     e->set_param(s, "pad_learn", "1");
-    send(e, s, 0x90, 72, 100); run(e, s, 1);
+    send(e, s, 0x90, 72, 100); run(e, s, 1); send(e, s, 0x80, 72, 0);
+    run(e, s, 1100);   /* > 3 s */
+    e->get_param(s, "chord", b2, sizeof b2); CHECK(!strcmp(b2, "PAD 1 NOTE = 72 C4: PADS ARE 72-87"), "timeout ends it '%s'", b2);
     CHECK(mpc_engine_changed(s, key, sizeof key) == 0, "learning the same note reports nothing");
+    /* a scale pad layout (C major from 72): every pad learned, 16 notes, the keys between them stay keys */
+    static const int SC[16] = {72, 74, 76, 77, 79, 81, 83, 84, 86, 88, 89, 91, 93, 95, 96, 98};
+    e->set_param(s, "pad_learn", "1");
+    for (int i = 0; i < 16; i++) { send(e, s, 0x90, SC[i], 100); run(e, s, 1); send(e, s, 0x80, SC[i], 0); run(e, s, 1); }
+    e->get_param(s, "chord", b2, sizeof b2); CHECK(!strcmp(b2, "LEARNED 16 PADS, PAD 1 = 72 C4"), "scale layout learned '%s'", b2);
+    CHECK(mpc_engine_changed(s, key, sizeof key) == 1, "the new pad table is reported (%s)", key);
+    send(e, s, 0x90, 74, 100); run(e, s, 1);
+    e->get_param(s, "slot_2_on", b2, sizeof b2); CHECK(!strcmp(b2, "1"), "74 is pad 2 (%s)", b2);
+    send(e, s, 0x80, 74, 0); send(e, s, 0x90, 84, 100); run(e, s, 1);
+    e->get_param(s, "slot_8_on", b2, sizeof b2); CHECK(!strcmp(b2, "1"), "84 is pad 8 (%s)", b2);
+    send(e, s, 0x80, 84, 0); send(e, s, 0x90, 73, 100); run(e, s, 1);
+    e->get_param(s, "slot_2_on", b2, sizeof b2);
+    CHECK(sounding() > 0 && strcmp(b2, "1"), "73 (between pads) plays as a key, C# (%d)", sounding());
+    send(e, s, 0x80, 73, 0); run(e, s, 1);
+    e->get_param(s, "state", buf, sizeof buf);
+    CHECK(strstr(buf, "pad_note_2=74;") && strstr(buf, "pad_note_16=98;"), "the pad table is in the state");
+    { void *s4 = e->create(NULL); e->set_param(s4, "state", buf);
+      e->get_param(s4, "pad_note_8", b2, sizeof b2); CHECK(!strcmp(b2, "84"), "reloads (%s)", b2);
+      e->set_param(s4, "state", "key=0;"); e->get_param(s4, "pad_note_8", b2, sizeof b2);
+      CHECK(!strcmp(b2, "128"), "a state without it clears it (%s)", b2); e->destroy(s4); }
+    /* stopped early with LEARN: the pads hit so far */
+    e->set_param(s, "pad_learn", "1");
+    send(e, s, 0x90, 60, 100); run(e, s, 1); send(e, s, 0x90, 64, 100); run(e, s, 1);
+    e->set_param(s, "pad_learn", "1"); run(e, s, 1);
+    e->get_param(s, "chord", b2, sizeof b2); CHECK(!strcmp(b2, "LEARNED 2 PADS, PAD 1 = 60 C3"), "stopped early '%s'", b2);
+    send(e, s, 0x80, 60, 0); send(e, s, 0x80, 64, 0); run(e, s, 1);
+    /* PAD 1 NOTE set by hand: chromatic again */
+    e->set_param(s, "pad_base", "36");
+    e->get_param(s, "pad_note_1", b2, sizeof b2); CHECK(!strcmp(b2, "128"), "PAD 1 NOTE by hand clears the table (%s)", b2);
+    run(e, s, 1);
+    e->destroy(s);
+
+    /* the loop breaker: our own notes coming back as keys (echoes the filter can't match, e.g. moved to another
+     * channel), many per window, window after window: everything stops for a second and the screen says so */
+    s = e->create(NULL);
+    run(e, s, 200);
+    e->set_param(s, "input", "1"); e->set_param(s, "extension", "3"); run(e, s, 1);
+    for (int w = 0; w < 3; w++) {
+        ev_n = 0;
+        send(e, s, 0x90, 60 + w, 100); run(e, s, 1);   /* a chord goes out; its notes come back late, many times */
+        int nb = ev_n < 8 ? ev_n : 8, nn[8];
+        for (int i = 0; i < nb; i++) nn[i] = ev[i][1];
+        for (int i = 0; i < 20; i++) { send(e, s, 0x90, nn[i % nb], 100); send(e, s, 0x80, nn[i % nb], 0); }
+        if (w < 2) { e->get_param(s, "chord", b2, sizeof b2); CHECK(strncmp(b2, "MIDI LOOP", 9), "window %d: not yet '%s'", w, b2); }
+        run(e, s, 36);   /* just past 100 ms */
+    }
+    e->get_param(s, "chord", b2, sizeof b2);
+    CHECK(!strcmp(b2, "MIDI LOOP STOPPED: CHECK THE TRACK'S MIDI INPUT") && sounding() == 0, "loop breaker '%s' (%d)", b2, sounding());
+    for (int i = 0; i < 128; i++) send(e, s, 0x80, i, 0);
+    run(e, s, 400);   /* > 1 s */
+    ev_n = 0; send(e, s, 0x90, 60, 100); run(e, s, 1);
+    CHECK(sounding() >= 3, "keys play again a second later (%d)", sounding());
+    send(e, s, 0x80, 60, 0); run(e, s, 1);
+    e->destroy(s);
+
+    /* KEY MAP = WHITE 1-8: C4 (72) plays chord 8, other Cs chord 1 */
+    s = e->create(NULL);
+    run(e, s, 200);
+    e->set_param(s, "input", "1"); e->set_param(s, "key_map", "2"); e->set_param(s, "source", "1"); run(e, s, 1);
+    send(e, s, 0x90, 72, 100); run(e, s, 1);
+    e->get_param(s, "slot_8_on", b2, sizeof b2); CHECK(!strcmp(b2, "1"), "WHITE 1-8: C4 is chord 8 (%s)", b2);
+    send(e, s, 0x80, 72, 0); send(e, s, 0x90, 60, 100); run(e, s, 1);
+    e->get_param(s, "slot_1_on", b2, sizeof b2); CHECK(!strcmp(b2, "1"), "C3 is chord 1 (%s)", b2);
+    send(e, s, 0x80, 60, 0); send(e, s, 0x90, 84, 100); run(e, s, 1);
+    e->get_param(s, "slot_1_on", b2, sizeof b2); CHECK(!strcmp(b2, "1"), "C5 is chord 1 (%s)", b2);
+    send(e, s, 0x80, 84, 0); run(e, s, 1);
+    e->get_param(s, "slot_8", b2, sizeof b2); CHECK(!strncmp(b2, "C4  ", 4), "tile 8 says C4 '%s'", b2);
+    e->set_param(s, "key_map", "0");
+    e->get_param(s, "slot_8", b2, sizeof b2); CHECK(!strncmp(b2, "8  ", 3), "WHITE KEYS: tile 8 is a number '%s'", b2);
+    send(e, s, 0x90, 72, 100); run(e, s, 1);
+    e->get_param(s, "slot_1_on", b2, sizeof b2); CHECK(!strcmp(b2, "1"), "WHITE KEYS: C4 is still chord 1 (%s)", b2);
     send(e, s, 0x80, 72, 0); run(e, s, 1);
     e->destroy(s);
 

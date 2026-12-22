@@ -13,6 +13,7 @@
 #include "engine.h"   /* copied from mpc-vst-plugins wrapper/ into vst/build/ by vst/build.sh */
 #include <errno.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,7 +58,8 @@ enum {
     P_EDIT, P_CROOT, P_CQUAL = P_CROOT + NUM_SLOTS,   /* CUSTOM: root and quality per slot */
     P_LAST_SRC = P_CQUAL + NUM_SLOTS,   /* hidden: SCALE or SET, whichever showed last (what COPY takes into CUSTOM) */
     P_ONE_CHORD, P_SOUND_AUTO,
-    NUM_P
+    P_PADN,   /* hidden: the note each of the 16 pads sends, set by LEARN (PAD_UNSET: chromatic from PAD 1 NOTE) */
+    NUM_P = P_PADN + 2 * NUM_SLOTS
 };
 static const struct { const char *key; int min, max, def; } PDEF[NUM_P] = {
     {"key", 0, 11, 0}, {"scale", 0, NUM_SCALES - 1, SCALE_MAJOR}, {"source", 0, 2, 0},
@@ -65,7 +67,7 @@ static const struct { const char *key; int min, max, def; } PDEF[NUM_P] = {
     {"inversion", 0, 3, 0}, {"octave", 0, 4, 2}, {"voice_lead", 0, 1, 1}, {"bass", 0, 1, 0},
     {"strum", 0, 100, 0}, {"strum_dir", 0, 1, 0}, {"vel_mode", 0, 1, 0}, {"velocity", 1, 127, 100},
     {"input", 0, 3, 3}, {"pad_base", 0, 120, 36}, {"channel", 1, 16, 2},
-    {"key_map", 0, 1, 0}, {"split", 0, 1, 0}, {"split_note", 0, 127, 60},
+    {"key_map", 0, 2, 0}, {"split", 0, 1, 0}, {"split_note", 0, 127, 60},
     {"sound", 0, 1, 1}, {"synth_level", 0, 100, 70},
     {"chord_type", 0, NUM_BTYPES - 1, BT_AUTO}, {"ext_6", 0, 1, 0}, {"ext_m7", 0, 1, 0}, {"ext_maj7", 0, 1, 0},
     {"ext_9", 0, 1, 0}, {"pad_buttons", 0, 1, 1}, {"latch", 0, 1, 0}, {"voice_dial", -12, 12, 0},
@@ -81,13 +83,18 @@ static const struct { const char *key; int min, max, def; } PDEF[NUM_P] = {
      * ONE CHORD defaults on, PREVIEW AUTO off (opt in: a track listening to all inputs hears the port and would
      * mute the synth at once). A project saved before they existed loads with them off (load_state), as it played. */
     {"one_chord", 0, 1, 1}, {"sound_auto", 0, 1, 0},
+    {"pad_note_1", 0, 128, 128}, {"pad_note_2", 0, 128, 128}, {"pad_note_3", 0, 128, 128}, {"pad_note_4", 0, 128, 128},
+    {"pad_note_5", 0, 128, 128}, {"pad_note_6", 0, 128, 128}, {"pad_note_7", 0, 128, 128}, {"pad_note_8", 0, 128, 128},
+    {"pad_note_9", 0, 128, 128}, {"pad_note_10", 0, 128, 128}, {"pad_note_11", 0, 128, 128}, {"pad_note_12", 0, 128, 128},
+    {"pad_note_13", 0, 128, 128}, {"pad_note_14", 0, 128, 128}, {"pad_note_15", 0, 128, 128}, {"pad_note_16", 0, 128, 128},
 };
+enum { PAD_UNSET = 128, LEARN_MS = 3000 };
 /* params added after a release: the value a saved state without them gets, so an old project plays as it did */
 static const struct { int p; int legacy; } ADDED[] = {{P_ONE_CHORD, 0}, {P_SOUND_AUTO, 0}};
 enum { SRC_SCALE, SRC_SET, SRC_CUSTOM };
 enum { TRAIL_N = 8, TRAIL_LEN = 12 };
 enum { IN_PADS, IN_KEYS, IN_BUTTONS, IN_PADS_KEYS };   /* PADS+KEYS: the pad range plays pads, other notes keys */
-enum { MAP_WHITE, MAP_SCALE };
+enum { MAP_WHITE, MAP_SCALE, MAP_WHITE8 };   /* WHITE 1-8: as WHITE KEYS, but C4 (72) plays chord 8 */
 
 typedef struct {
     int active, slot, vel, n;
@@ -173,6 +180,12 @@ typedef struct {
     int out_dirty;               /* something went out since the last all-off burst */
     float fade;                  /* the preview synth's output gain: ramps to 0 over one block when it is switched off */
     int learned;                 /* PAD 1 NOTE was set by a learn: tell the host (mpc_engine_changed) */
+    atomic_int learning;         /* LEARN in progress (set on the audio thread, read by set_param) */
+    int learn_k;                 /* pads learned so far */
+    long burst_at, loop_until;   /* the loop breaker (midi()): note-ons counted per BURST_MS, ignored until loop_until */
+    int burst_n, burst_run;
+    long learn_at;               /* when the last pad was learned: LEARN_MS later it ends with what it has */
+    unsigned char learn_n[2 * NUM_SLOTS];
 } inst_t;
 
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -207,6 +220,9 @@ static int note_name(const inst_t *s, int note, char *buf, int len) {
 }
 
 #define ECHO_FRAMES ((long)ECHO_MS * SR / 1000)
+#define BURST_FRAMES ((long)100 * SR / 1000)   /* the loop breaker's window: 100 ms */
+#define BURST_MAX 16                           /* note-ons in it, BURST_RUN windows in a row: no one plays that */
+#define BURST_RUN 3
 #define LATE_FRAMES ((long)LATE_MS * SR / 1000)
 
 static int retryable(int r) { return r == -EAGAIN || r == -ENOMEM; }
@@ -733,6 +749,10 @@ static void play_key(inst_t *s, int note, int vel) {
         return;
     }
     slot = WHITE[pc];
+    if (s->p[P_KEY_MAP] == MAP_WHITE8 && note == 72) {   /* WHITE 1-8: C4, the C above the C3 octave, is chord 8 */
+        slot = 7;
+        shift = s->p[P_SOURCE] == SRC_SCALE;   /* the tonic an octave up, as pad 8 plays it */
+    }
     slot_chord(s, slot, &c);
     if (BLACK[pc]) {
         vary_chord(&c, s->p[P_KEY], source_mode(s), &v);   /* coloured in the set's mode; CUSTOM by quality */
@@ -769,10 +789,21 @@ static void button_build(inst_t *s, int root_kind, int root, chord_t *c, int *sh
     else button_chord(s->p[P_KEY], s->p[P_SCALE], pc, type, ext, c, s->qbuf, sizeof s->qbuf, fl);
 }
 
+/* which pad (0..15) an input note is, or -1: the 16 learned notes if LEARN found a non-chromatic layout, else PAD 1 NOTE .. +15 */
+static int pad_idx(const inst_t *s, int note) {
+    if (s->p[P_PADN] != PAD_UNSET) {
+        for (int i = 0; i < 2 * NUM_SLOTS; i++) if (s->p[P_PADN + i] == note) return i;
+        return -1;
+    }
+    int d = note - s->p[P_PAD_BASE];
+    return d >= 0 && d < 2 * NUM_SLOTS ? d : -1;
+}
+static int in_pads(const inst_t *s, int note) { return pad_idx(s, note) >= 0; }
+
 /* how a BUTTONS note plays: 2 = a root pad (root = its place, 0..7), 1 = a key (root = the note) */
 static void button_root(const inst_t *s, int note, int *kind, int *root) {
-    int d = note - s->p[P_PAD_BASE];
-    *kind = s->p[P_PAD_BTNS] && d >= NUM_SLOTS && d < 2 * NUM_SLOTS ? 2 : 1;
+    int d = pad_idx(s, note);
+    *kind = s->p[P_PAD_BTNS] && d >= NUM_SLOTS ? 2 : 1;
     *root = *kind == 2 ? d - NUM_SLOTS : note;
 }
 
@@ -925,12 +956,10 @@ static void poll_reset(inst_t *s) {
     if (atomic_fetch_and(&s->taps, ~(1u << TAP_RESET)) & (1u << TAP_RESET)) reset_input(s);
 }
 
-/* an input note in the pad range (PAD 1 NOTE .. +15) */
-static int in_pads(const inst_t *s, int note) { int d = note - s->p[P_PAD_BASE]; return d >= 0 && d < 2 * NUM_SLOTS; }
 
 /* the chord an input note plays (its route is RT_CHORD), from the settings now */
 static void chord_on(inst_t *s, int note, int vel) {
-    int d = note - s->p[P_PAD_BASE], in = s->p[P_INPUT];
+    int d = pad_idx(s, note), in = s->p[P_INPUT];
     if (in == IN_BUTTONS) {
         held_t *h = &s->held[note];
         button_root(s, note, &h->root_kind, &h->root);
@@ -977,19 +1006,55 @@ static void route_off(inst_t *s, int note) {
     }
 }
 
-/* PAD 1 NOTE LEARN: this note-on is pad 1 from now on. It plays nothing itself; the chord line says what was set. */
-static void learn_pad(inst_t *s, int note) {
-    int base = clampi(note, PDEF[P_PAD_BASE].min, PDEF[P_PAD_BASE].max);
-    if (base != s->p[P_PAD_BASE]) {
-        s->p[P_PAD_BASE] = base;
-        reset_input(s);   /* as a PAD 1 NOTE change from the screen does */
-        s->learned = 1;
-    }
+static void say(inst_t *s, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void say(inst_t *s, const char *fmt, ...) {
     int w = 1 - atomic_load(&s->text_idx);
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(s->text[w], sizeof s->text[0], fmt, ap);
+    va_end(ap);
+    atomic_store(&s->text_idx, w);
+}
+
+/* LEARN ends: pad 1's note becomes PAD 1 NOTE. Pads that went up one note at a time (or pad 1 alone) are chromatic and
+ * need no table; any other layout (a scale pad mode) keeps the learned notes, and pads not hit play nothing. */
+static void learn_end(inst_t *s) {
+    int k = s->learn_k, chroma = 1;
+    s->learn_k = 0;
+    atomic_store(&s->learning, 0);
+    if (!k) { say(s, "LEARN STOPPED"); return; }
+    for (int i = 1; i < k; i++) if (s->learn_n[i] != s->learn_n[0] + i) chroma = 0;
+    int base = clampi(s->learn_n[0], PDEF[P_PAD_BASE].min, PDEF[P_PAD_BASE].max), changed = base != s->p[P_PAD_BASE];
+    s->p[P_PAD_BASE] = base;
+    for (int i = 0; i < 2 * NUM_SLOTS; i++) {
+        int v = chroma ? PAD_UNSET : i < k ? s->learn_n[i] : PAD_UNSET;
+        if (s->p[P_PADN + i] != v) changed = 1;
+        s->p[P_PADN + i] = v;
+    }
+    if (changed) { reset_input(s); s->learned = 1; }   /* as a PAD 1 NOTE change from the screen does */
     char nm[16];
     note_name(s, base, nm, sizeof nm);
-    snprintf(s->text[w], sizeof s->text[0], "PAD 1 NOTE = %d %s: PADS ARE %d-%d", base, nm, base, base + 2 * NUM_SLOTS - 1);
-    atomic_store(&s->text_idx, w);
+    if (chroma) say(s, "PAD 1 NOTE = %d %s: PADS ARE %d-%d", base, nm, base, base + 2 * NUM_SLOTS - 1);
+    else say(s, "LEARNED %d PADS, PAD 1 = %d %s", k, base, nm);
+}
+
+/* LEARN pressed (start, or stop while learning), and the timeout: from midi() and render() */
+static void poll_learn(inst_t *s) {
+    int lr = atomic_exchange(&s->learn, 0);
+    if (lr == 1) { s->learn_k = 0; s->learn_at = s->now; atomic_store(&s->learning, 1); }
+    else if (lr == 2 && atomic_load(&s->learning)) learn_end(s);
+    if (atomic_load(&s->learning) && s->learn_k && s->now - s->learn_at > (long)LEARN_MS * SR / 1000) learn_end(s);
+}
+
+/* LEARN: this note-on is the next pad. It plays nothing itself. Pad 2 one note above pad 1 means chromatic pads: done.
+ * Otherwise every pad up to 16; LEARN_MS with no new pad (or LEARN again) ends it with what it has. */
+static void learn_pad(inst_t *s, int note) {
+    for (int i = 0; i < s->learn_k; i++) if (s->learn_n[i] == note) return;   /* a pad hit again */
+    s->learn_n[s->learn_k++] = (unsigned char)note;
+    s->learn_at = s->now;
+    if (s->learn_k == 2 * NUM_SLOTS || (s->learn_k == 2 && note == s->learn_n[0] + 1)) { learn_end(s); return; }
+    if (s->learn_k == 1) say(s, "PAD 1 = %d: NOW PAD 2 (OR WAIT)", note);
+    else say(s, "PAD %d = %d: NOW PAD %d", s->learn_k, note, s->learn_k + 1);
 }
 
 static void destroy(void *inst) {
@@ -1035,9 +1100,25 @@ static void midi(void *inst, const uint8_t *msg, int len) {
         return;
     }
     if (!on) { route_off(s, note); return; }
-    if (atomic_exchange(&s->learn, 0)) { learn_pad(s, note); return; }
+    poll_learn(s);
+    if (atomic_load(&s->learning)) { learn_pad(s, note); return; }
+    /* a feedback loop the echo filters missed: note-ons of notes we just sent, more than hands play, window after
+     * window. Stop everything for a moment. Only notes we sent count, so fast playing or a busy sequence can't trip it. */
+    int ours = 0;
+    for (int c = 0; c < 16 && !ours; c++) ours = s->pend_on[c][note] && s->now - s->on_at[c][note] <= LATE_FRAMES;
+    if (ours && s->now - s->burst_at > BURST_FRAMES) {
+        long gap = s->now - s->burst_at;
+        s->burst_run = s->burst_n > BURST_MAX && gap <= 2 * BURST_FRAMES ? s->burst_run + 1 : 0;
+        s->burst_at = s->now; s->burst_n = 0;
+    }
+    if (ours && ++s->burst_n > BURST_MAX && s->burst_run >= BURST_RUN - 1 && s->now >= s->loop_until) {
+        s->loop_until = s->now + 2 * BURST_FRAMES * 5;
+        panic(s, 0);
+        say(s, "MIDI LOOP STOPPED: CHECK THE TRACK'S MIDI INPUT");
+    }
+    if (s->now < s->loop_until) return;
     /* what this note will do, from the settings now; its note-off follows the same route */
-    int d = note - s->p[P_PAD_BASE], r, in = s->p[P_INPUT];
+    int d = pad_idx(s, note), r, in = s->p[P_INPUT];
     int keys = in == IN_KEYS || (in == IN_PADS_KEYS && !in_pads(s, note));   /* played as a key */
     if (keys && s->p[P_SPLIT] && note >= s->p[P_SPLIT_NOTE]) r = RT_THRU;   /* a melody over the chords */
     else if (in == IN_BUTTONS && s->p[P_PAD_BTNS] && d >= 0 && d < NUM_SLOTS) r = RT_BUTTON + d;
@@ -1074,6 +1155,7 @@ static void midi(void *inst, const uint8_t *msg, int len) {
 
 static void render(void *inst, int16_t *out, int frames) {
     inst_t *s = inst;
+    poll_learn(s);
     unsigned taps = atomic_exchange(&s->taps, 0);
     if (s->outq_n) retry_out(s);   /* note-offs the port refused last time go first */
     if (taps & (1u << TAP_PANIC)) panic(s, 1);
@@ -1148,6 +1230,7 @@ static void load_state(inst_t *s, const char *st) {
         snprintf(k, sizeof k, "%s=", PDEF[ADDED[a].p].key);
         if (!strstr(st, k)) s->p[ADDED[a].p] = ADDED[a].legacy;
     }
+    if (strchr(st, '=')) for (int i = 0; i < 2 * NUM_SLOTS; i++) s->p[P_PADN + i] = PAD_UNSET;   /* saved only when learned */
     snprintf(buf, sizeof buf, "%s", st);
     for (char *kv = strtok_r(buf, ";", &save); kv; kv = strtok_r(NULL, ";", &save)) {
         char *eq = strchr(kv, '=');
@@ -1168,6 +1251,8 @@ static void set_param(void *inst, const char *key, const char *val) {
         if (s->p[i] != was && (i == P_INPUT || i == P_PAD_BTNS || i == P_PAD_BASE || i == P_SPLIT ||
                                (i == P_SPLIT_NOTE && s->p[P_SPLIT] && (s->p[P_INPUT] == IN_KEYS || s->p[P_INPUT] == IN_PADS_KEYS))))
             atomic_fetch_or(&s->taps, 1u << TAP_RESET);   /* the audio thread ends what the keys hold (reset_input) */
+        if (s->p[i] != was && i == P_PAD_BASE)   /* PAD 1 NOTE set by hand: chromatic pads from it */
+            for (int k = 0; k < 2 * NUM_SLOTS; k++) s->p[P_PADN + k] = PAD_UNSET;
         if (s->p[i] != was && (i == P_CTYPE || i == P_X6 || i == P_XM7 || i == P_XMAJ7 || i == P_X9 || i == P_EXT))
             atomic_fetch_or(&s->taps, 1u << TAP_RECHORD);   /* the audio thread re-chords the held button roots */
     }
@@ -1182,10 +1267,13 @@ static void set_param(void *inst, const char *key, const char *val) {
     else if (!strcmp(key, "panic")) { if (atof(val) > 0.5) atomic_fetch_or(&s->taps, 1u << TAP_PANIC); }
     else if (!strcmp(key, "pad_learn")) {   /* the next note-on sets PAD 1 NOTE (midi(), learn_pad()) */
         if (atof(val) > 0.5) {
-            atomic_store(&s->learn, 1);
-            int w = 1 - atomic_load(&s->text_idx);
-            snprintf(s->text[w], sizeof s->text[0], "LEARN: PLAY PAD 1 NOW");
-            atomic_store(&s->text_idx, w);
+            if (atomic_load(&s->learning)) atomic_store(&s->learn, 2);   /* again while learning: stop */
+            else {
+                atomic_store(&s->learn, 1);
+                int w = 1 - atomic_load(&s->text_idx);
+                snprintf(s->text[w], sizeof s->text[0], "LEARN: HIT PADS 1, 2, 3... IN ORDER");
+                atomic_store(&s->text_idx, w);
+            }
         }
     }
     else if (!strcmp(key, "state")) load_state(s, val);
@@ -1205,13 +1293,13 @@ static int get_param(void *inst, const char *key, char *buf, int len) {
     int i = find_param(key), sl;
     if (i >= 0) return snprintf(buf, len, "%d", s->p[i]) + 1;
     if ((sl = slot_index(key, "")) >= 0) {   /* a tile: "3  Em7", the key letter instead on the white keys */
-        static const char *const WHITE[NUM_SLOTS] = {"C", "D", "E", "F", "G", "A", "B", "8"};
+        static const char *const WHITE[NUM_SLOTS] = {"C", "D", "E", "F", "G", "A", "B", "C4"};
         chord_t c;
         char nm[32], num[4];
         slot_chord(s, sl, &c);
         chord_name(&c, flats(s), nm, sizeof nm);
         snprintf(num, sizeof num, "%d", sl + 1);
-        return snprintf(buf, len, "%s  %s%s", s->p[P_INPUT] == IN_KEYS && s->p[P_KEY_MAP] == MAP_WHITE ? WHITE[sl] : num,
+        return snprintf(buf, len, "%s  %s%s", s->p[P_INPUT] == IN_KEYS && s->p[P_KEY_MAP] != MAP_SCALE && (sl < 7 || s->p[P_KEY_MAP] == MAP_WHITE8) ? WHITE[sl] : num,
                         nm, s->p[P_SOURCE] == SRC_CUSTOM && s->p[P_EDIT] == sl ? "   < EDIT" : "") + 1;
     }
     if (!strcmp(key, "edit_root")) return snprintf(buf, len, "%d", s->p[P_CROOT + s->p[P_EDIT]]) + 1;
@@ -1282,7 +1370,8 @@ static int get_param(void *inst, const char *key, char *buf, int len) {
     }
     if (!strcmp(key, "state")) {
         int n = 0;
-        for (int k = 0; k < NUM_P && n < len; k++) n += snprintf(buf + n, len - n, "%s=%d;", PDEF[k].key, s->p[k]);
+        for (int k = 0; k < NUM_P && n < len; k++)
+            if (k < P_PADN || s->p[k] != PAD_UNSET) n += snprintf(buf + n, len - n, "%s=%d;", PDEF[k].key, s->p[k]);
         return n < len ? n + 1 : 0;
     }
     return 0;

@@ -317,7 +317,8 @@
       "name": "Key Map",
       "options": [
         "White Keys",
-        "Scale Notes"
+        "Scale Notes",
+        "White 1-8"
       ],
       "default": 0,
       "qlink_ticks": 6
