@@ -32,9 +32,14 @@
 enum { PF_CHORD, PF_SLOP, PF_ARP_UP, PF_ARP_DOWN, PF_ARP_UPDOWN, PF_HARP, PF_PAT1, PF_PAT2, PF_PAT3, NUM_PERFORM };
 static const char *const PATTERNS[3] = {"x..x..x...x.x...", "x.x.x.x.x.x.x.x.", "x..x..x.x..x..x."};
 enum { NUM_RATES = 6 };
-static const float RATE_BEATS[NUM_RATES] = {1.0f, 0.5f, 1.0f / 3, 0.25f, 1.0f / 6, 0.125f};   /* 1/4 1/8 1/8T 1/16 1/16T 1/32 */
-/* the panic, input-reset and re-chord taps share the slot tap mask above the slots */
-enum { TAP_RECHORD = 29, TAP_RESET = 30, TAP_PANIC = 31 };
+static const double RATE_BEATS[NUM_RATES] = {1.0, 0.5, 1.0 / 3, 0.25, 1.0 / 6, 0.125};   /* 1/4 1/8 1/8T 1/16 1/16T 1/32 */
+/* the panic, input-reset, re-chord and transport-stop taps share the slot tap mask above the slots */
+enum { TAP_STOP = 28, TAP_RECHORD = 29, TAP_RESET = 30, TAP_PANIC = 31 };
+/* ARP, HARP and PATTERN run on one step clock per instance (seq_clock()): on the host's song position while MPC
+ * plays, free-running otherwise. A new chord's first step waits for the grid line if it is this close (beats, a
+ * 1/32 note; at most half a step), else it plays at once as the step under way and the rest follow the grid. */
+#define SNAP_BEATS 0.125
+#define IS_SEQ(pf) ((pf) >= PF_ARP_UP)   /* ARP, HARP, PATTERN: stepped by the clock, one chord at a time */
 #define RECHORD_MS 40         /* a chord button let go re-chords the roots still held this much later (a roll-off changes nothing) */
 /* how an input note's note-on was handled, so its note-off goes the same way whatever the settings are by then */
 enum { RT_NONE, RT_CHORD, RT_THRU, RT_BUTTON = 16 };   /* RT_BUTTON + b: chord button pad b (0-7) */
@@ -76,8 +81,10 @@ typedef struct {
     unsigned sent;            /* bit i: note i is sounding */
     long release_at;          /* screen taps only; 0 = held until note-off */
     int latched;              /* key let go with LATCH on: sounds until the next chord */
-    int perform, step;        /* PF_*; arp/pattern step counter */
-    long step_len, next_step; /* frames per arp/pattern step, frame of the next one */
+    int perform, step;        /* PF_*; ARP/HARP: steps played so far (the arp note sounding is step - 1) */
+    int kick;                 /* ARP/HARP/PATTERN: play step kick_k at the next render (a press off the grid) */
+    long kick_k;
+    double min_beat;          /* ARP/HARP/PATTERN: grid steps before this beat are not played (the kick took it) */
     int root_kind, root;      /* button chords: 1 = key (root = the note), 2 = pad (root = slot), for re-chording */
     unsigned gen;             /* button chords: the inst_t btn_gen it was built with */
 } held_t;
@@ -109,6 +116,18 @@ typedef struct {
     unsigned char route[128];    /* RT_*: how each input note still down was routed */
     char qbuf[32];               /* name of a button chord the quality table lacks */
     float bpm;                   /* host tempo, for arp/pattern/harp rates */
+    /* the song position (song_pos(), once per host block): ppq at frame pos_frame, the tempo, transport playing */
+    double pos_ppq, pos_bpm;
+    long pos_frame;
+    int pos_play;
+    /* the step clock: seq_hw = the beat every ARP/HARP/PATTERN step before which has been played (a high-water
+     * mark on the song position while playing; the free-running clock itself otherwise) */
+    double seq_hw;
+    int clk_host;                /* the last render ran on the song position */
+    int seq_id;                  /* the id whose chord the clock steps, -1 = none */
+    long seq_until;              /* frame the last stepped chord ended (a new one then takes over its phase) */
+    long last_step_at;           /* frame the last step was played */
+    int seq_wrap;                /* the song position just jumped back (a loop): don't play the loop start twice */
     unsigned rng;
     int in_ch;                   /* channel the last key/pad came in on */
     int echo_seen;               /* our port's notes come back (it is enabled as a track input) */
@@ -199,6 +218,7 @@ static void release(inst_t *s, int id) {
         if (h->sent & (1u << i)) note_off(s, h->ch[i], h->note[i]);
     h->active = 0;
     h->latched = 0;
+    if (id == s->seq_id) { s->seq_id = -1; s->seq_until = s->now; }
 }
 
 /* fl: spelling, -1 = the key's */
@@ -260,9 +280,31 @@ static void dial(voicing_t *v, int steps, int bass) {
     }
 }
 
-static long step_frames(const inst_t *s) {
-    float bpm = s->bpm >= 20 && s->bpm <= 400 ? s->bpm : 120;
-    return (long)(SR * 60.0f / bpm * RATE_BEATS[clampi(s->p[P_RATE], 0, NUM_RATES - 1)]);
+/* ---- the step clock ----
+ * One per instance, in beats, kept as a double so it never drifts. While MPC plays and song_pos() gives a valid
+ * position, a render's span is the song position extrapolated from the last song_pos() (called once per host block,
+ * before that block's renders); otherwise it is a free-running count at the tempo. RATE and the tempo are read on
+ * every render, so turning RATE or changing the tempo moves the next step at once. */
+static double free_bpm(const inst_t *s) { return s->bpm >= 20 && s->bpm <= 400 ? s->bpm : 120; }
+
+static int clock_host(const inst_t *s) {
+    return s->pos_play && s->pos_ppq > -0.5 && s->pos_bpm > 0 && s->now - s->pos_frame < SR;
+}
+
+/* the song position at frame s->now (valid when clock_host()) */
+static double host_beat(const inst_t *s) { return s->pos_ppq + (double)(s->now - s->pos_frame) * s->pos_bpm / (60.0 * SR); }
+
+/* the clock's beat now: what a chord pressed now lines up against */
+static double clock_now(const inst_t *s) {
+    if (!clock_host(s)) return s->seq_hw;
+    double b = host_beat(s);
+    return s->clk_host && b < s->seq_hw && s->seq_hw - b < 1.0 ? s->seq_hw : b;   /* a tempo change steps ppq back */
+}
+
+/* beats per step of a stepped perform mode at the RATE set now (HARP: four notes a step) */
+static double step_beats(const inst_t *s, int perform) {
+    double b = RATE_BEATS[clampi(s->p[P_RATE], 0, NUM_RATES - 1)];
+    return perform == PF_HARP ? b / 4 : b;
 }
 
 /* LATCH: a new chord ends the latched one */
@@ -295,7 +337,25 @@ static void build_voicing(inst_t *s, const chord_t *c, int shift, int perform, v
         }
 }
 
-/* a new chord on id (released already): its notes due from now (strum, slop, harp), arp/pattern from step 0 */
+/* ARP/HARP/PATTERN: a new chord takes over the step clock. One stepped chord per instance: the one running is let
+ * go (its key's note-off then finds nothing to end). Its first step: on the next grid line if that is within
+ * SNAP_BEATS, else at once as the step under way (a press on a grid line is that step). With nothing to take over and no song position, the free clock
+ * restarts at the press, so the figure starts there (a pattern on its first step). */
+static void seq_start(inst_t *s, int id, held_t *h) {
+    if (s->seq_id >= 0 && s->seq_id != id) release(s, s->seq_id);
+    int takeover = s->seq_until == s->now;   /* a stepped chord sounded up to this very press (legato) */
+    s->seq_id = id;
+    h->min_beat = -1e18;
+    if (!clock_host(s) && !takeover) { s->seq_hw = 0; return; }
+    double L = step_beats(s, h->perform), b = clock_now(s), k0 = floor(b / L), next = (k0 + 1) * L;
+    if (k0 * L < b - 1e-9 && next - b <= (SNAP_BEATS < L / 2 ? SNAP_BEATS : L / 2)) return;   /* just before a grid line: wait */
+    h->kick = 1;   /* on a grid line, or well past one: that step now */
+    h->kick_k = (long)k0;
+    h->min_beat = (k0 + 0.5) * L;
+}
+
+/* a new chord on id (released already): its notes due from now (strum, slop), ARP/HARP/PATTERN from step 0 on the
+ * step clock */
 static void start_chord(inst_t *s, int id, int slot, const notes_t *nt, int vel, long release_at, int perform) {
     held_t *h = &s->held[id];
     int kind = h->root_kind, root = h->root;   /* kept across a re-chord */
@@ -310,17 +370,13 @@ static void start_chord(inst_t *s, int id, int slot, const notes_t *nt, int vel,
     h->n = nt->n;
     memcpy(h->note, nt->note, sizeof h->note);
     memcpy(h->ch, nt->ch, sizeof h->ch);
-    long gap = (long)s->p[P_STRUM] * SR / 1000, step = step_frames(s);
-    h->step_len = step;
-    h->next_step = s->now;
+    long gap = (long)s->p[P_STRUM] * SR / 1000;
     for (int i = 0; i < h->n; i++) {
-        switch (h->perform) {
-        case PF_SLOP: h->due[i] = s->now + (long)(rnd(s) % (unsigned)((gap ? gap : (long)40 * SR / 1000) + 1)); break;
-        case PF_HARP: h->due[i] = s->now + step / 4 * i; break;
-        default:      /* strum: up = lowest note first, down = highest first */
-            h->due[i] = s->now + gap * (s->p[P_STRUM_DIR] ? h->n - 1 - i : i);
-        }
+        if (IS_SEQ(h->perform)) h->due[i] = s->now;   /* unused: the clock plays them */
+        else if (h->perform == PF_SLOP) h->due[i] = s->now + (long)(rnd(s) % (unsigned)((gap ? gap : (long)40 * SR / 1000) + 1));
+        else h->due[i] = s->now + gap * (s->p[P_STRUM_DIR] ? h->n - 1 - i : i);   /* strum: up = lowest note first */
     }
+    if (IS_SEQ(h->perform)) seq_start(s, id, h);
 }
 
 /* id: the input note (or 128 + slot for a tap); slot: the screen tile to light (-1: none);
@@ -383,6 +439,9 @@ static void retune(inst_t *s, held_t *h, const notes_t *nt) {
             note_on(s, h->ch[i], h->note[i], h->vel);
             h->sent = 1u << i;
         }
+    } else if (h->perform == PF_HARP) {   /* a new note the harp has run past already sounds now; the rest in their turn */
+        for (int j = 0; j < h->n && j < h->step; j++)
+            if (added & (1u << j)) { note_on(s, h->ch[j], h->note[j], h->vel); h->sent |= 1u << j; }
     }
 }
 
@@ -399,24 +458,20 @@ static void rechord_diff(inst_t *s, int id, int slot, const chord_t *c, int shif
     retune(s, h, &nt);
 }
 
-/* ARP: one note at a time, a step apart; the last one sounds until the next */
-static void arp_step(inst_t *s, held_t *h, long until) {
-    while (h->n > 0 && h->next_step < until) {
-        int i = arp_index(h, h->step);
-        for (int j = 0; j < h->n; j++)
-            if (h->sent & (1u << j)) { note_off(s, h->ch[j], h->note[j]); h->sent &= ~(1u << j); }
-        note_on(s, h->ch[i], h->note[i], h->vel);
-        h->sent |= 1u << i;
-        h->step++;
-        h->next_step += h->step_len;
+/* one step of the stepped chord; k: the clock's step number (song position / step length).
+ * ARP: one note at a time, the last one sounding until the next, in order from the chord's first step.
+ * HARP: the next note of the run joins (all sound until the chord ends).
+ * PATTERN: the whole chord on each hit, off on the step after it unless that is a hit too; the pattern place is
+ * k mod 16, so on the song position the pattern sits on the bar whenever the chord comes in. */
+static void seq_step(inst_t *s, held_t *h, long k) {
+    if (h->n <= 0) return;
+    if (h->perform == PF_HARP) {
+        if (h->step < h->n && !(h->sent & (1u << h->step))) { note_on(s, h->ch[h->step], h->note[h->step], h->vel); h->sent |= 1u << h->step; }
+        if (h->step < h->n) h->step++;
+        return;
     }
-}
-
-/* PATTERN: the whole chord on each hit, off on the step after it unless that is a hit too */
-static void pattern_step(inst_t *s, held_t *h, long until) {
-    const char *pat = PATTERNS[h->perform - PF_PAT1];
-    while (h->next_step < until) {
-        int hit = pat[h->step % 16] == 'x';
+    if (h->perform >= PF_PAT1) {
+        int hit = PATTERNS[h->perform - PF_PAT1][((k % 16) + 16) % 16] == 'x';
         if (hit || h->sent)
             for (int j = 0; j < h->n; j++)
                 if (h->sent & (1u << j)) note_off(s, h->ch[j], h->note[j]);
@@ -424,8 +479,52 @@ static void pattern_step(inst_t *s, held_t *h, long until) {
         if (hit)
             for (int j = 0; j < h->n; j++) { note_on(s, h->ch[j], h->note[j], h->vel); h->sent |= 1u << j; }
         h->step++;
-        h->next_step += h->step_len;
+        return;
     }
+    int i = arp_index(h, h->step);
+    for (int j = 0; j < h->n; j++)
+        if (h->sent & (1u << j)) { note_off(s, h->ch[j], h->note[j]); h->sent &= ~(1u << j); }
+    note_on(s, h->ch[i], h->note[i], h->vel);
+    h->sent |= 1u << i;
+    h->step++;
+}
+
+/* the stepped chord's steps whose grid line falls in [from, to) (beats) */
+static void seq_run(inst_t *s, double from, double to) {
+    if (s->seq_id < 0) return;
+    held_t *h = &s->held[s->seq_id];
+    if (!h->active || !IS_SEQ(h->perform)) return;
+    if (h->kick) { h->kick = 0; seq_step(s, h, h->kick_k); s->last_step_at = s->now; }
+    double L = step_beats(s, h->perform), lo = from > h->min_beat ? from : h->min_beat;
+    long k = (long)ceil(lo / L);
+    while ((double)(k - 1) * L >= lo) k--;
+    while ((double)k * L < lo) k++;
+    double half = L * 30.0 * SR / (s->clk_host ? s->pos_bpm : free_bpm(s));   /* half a step, in frames */
+    for (int guard = 0; (double)k * L < to && guard < 64 && h->active; k++, guard++) {
+        if (s->seq_wrap && s->now - s->last_step_at < half) continue;   /* the loop start, played before the wrap */
+        seq_step(s, h, k);
+        s->last_step_at = s->now;
+    }
+}
+
+/* a render's span on the clock: plays the steps in it and moves the clock on. While playing, steps are placed from the
+ * song position a block ahead: a small step back (a tempo change) plays nothing twice, a jump of more than a beat (a
+ * loop, a locate) or the transport starting re-anchors on the new position (docs/MIDI_TIMING.md). */
+static void seq_clock(inst_t *s, int frames) {
+    int host = clock_host(s);
+    double b0, bpm = host ? s->pos_bpm : free_bpm(s);
+    if (host) {
+        b0 = host_beat(s);
+        /* a jump: from a little before the new position, so a step right on it still plays through MPC's jitter
+         * (to -0.0009 beat). Back (a loop) the last block's look-ahead may have played the loop start already:
+         * seq_run() then skips a step that comes less than half a step after the last one. */
+        if (!s->clk_host) s->seq_hw = b0;
+        else if (fabs(b0 - s->seq_hw) > 1.0) { s->seq_wrap = b0 < s->seq_hw; s->seq_hw = b0 - 0.002; }
+    } else b0 = s->seq_hw;
+    s->clk_host = host;
+    double b1 = b0 + (double)frames * bpm / (60.0 * SR);
+    if (b1 > s->seq_hw) { seq_run(s, s->seq_hw, b1); s->seq_hw = b1; }
+    s->seq_wrap = 0;
 }
 
 static void play(inst_t *s, int id, int slot, int shift, int vel, long release_at) {
@@ -526,8 +625,7 @@ static void flush(inst_t *s, long until) {
     for (int id = 0; id < NUM_IDS; id++) {
         held_t *h = &s->held[id];
         if (!h->active) continue;
-        if (h->perform >= PF_ARP_UP && h->perform <= PF_ARP_UPDOWN) { arp_step(s, h, until); continue; }
-        if (h->perform >= PF_PAT1) { pattern_step(s, h, until); continue; }
+        if (IS_SEQ(h->perform)) continue;   /* the step clock plays these (seq_clock) */
         for (int i = 0; i < h->n; i++)
             if (!(h->sent & (1u << i)) && h->due[i] < until) {
                 note_on(s, h->ch[i], h->note[i], h->vel);
@@ -557,6 +655,10 @@ static void *create(const char *dir) {
     s->quiet_until = (long)QUIET_MS * SR / 1000;
     memset(s->thru_ch, -1, sizeof s->thru_ch);
     s->bpm = 120;
+    s->pos_ppq = -1;
+    s->seq_id = -1;
+    s->seq_until = -1;
+    s->last_step_at = -SR;
     s->rng = 0x9e3779b9u;
     s->in_ch = -1;
     s->last_src = SRC_SCALE;
@@ -570,6 +672,7 @@ static void *create(const char *dir) {
 
 static void panic(inst_t *s) {
     for (int id = 0; id < NUM_IDS; id++) s->held[id].active = 0;
+    s->seq_id = -1;
     memset(s->thru_ch, -1, sizeof s->thru_ch);
     s->btn_types = 0;
     s->btn_last = s->btn_ext = 0;
@@ -678,6 +781,9 @@ static void render(void *inst, int16_t *out, int frames) {
     unsigned taps = atomic_exchange(&s->taps, 0);
     if (taps & (1u << TAP_PANIC)) panic(s);
     if (taps & (1u << TAP_RESET)) reset_input(s);
+    if (taps & (1u << TAP_STOP))   /* the transport stopped: a latched arp, harp or pattern stops with it */
+        for (int id = 0; id < NUM_IDS; id++)
+            if (s->held[id].active && s->held[id].latched && IS_SEQ(s->held[id].perform)) release(s, id);
     if (taps & (1u << TAP_RECHORD)) {   /* CHORD TYPE or an ADD switch changed: re-chord the roots held now */
         s->btn_gen++;
         if (!s->rechord_at) rechord(s);   /* a button release pending: that re-chord picks it up, when it is due */
@@ -690,6 +796,7 @@ static void render(void *inst, int16_t *out, int frames) {
             play(s, 128 + i, i, 0, 100, s->now + (long)TAP_MS * SR / 1000);
         }
     flush(s, s->now + frames);
+    seq_clock(s, frames);
     for (int i = 0; i < NUM_SLOTS; i++) {
         held_t *h = &s->held[128 + i];
         if (h->active && h->release_at && s->now >= h->release_at) release(s, 128 + i);
@@ -763,6 +870,7 @@ static void set_param(void *inst, const char *key, const char *val) {
     else if (!strcmp(key, "panic")) { if (atof(val) > 0.5) atomic_fetch_or(&s->taps, 1u << TAP_PANIC); }
     else if (!strcmp(key, "state")) load_state(s, val);
     else if (!strcmp(key, "lfo_bpm")) s->bpm = (float)atof(val);   /* the host tempo (vst.json HAS_LFO_BPM) */
+    else if (!strcmp(key, "transport")) { if (atof(val) < 0.5) atomic_fetch_or(&s->taps, 1u << TAP_STOP); }   /* HAS_TRANSPORT */
     if (i == P_CHANNEL) s->echo_clash = 0;
     if (i == P_SET) s->p[P_SET] = clampi(s->p[P_SET], 0, NUM_CHORD_SETS - 1);
     if (i == P_SOURCE && s->p[P_SOURCE] != SRC_CUSTOM) s->last_src = s->p[P_SOURCE];
@@ -841,5 +949,17 @@ static int get_param(void *inst, const char *key, char *buf, int len) {
     return 0;
 }
 
-static const mpc_engine_t ENGINE = {create, destroy, midi, set_param, get_param, render, NULL, NULL};
+/* vst.json HAS_SONG_POS: once per host block, before its renders (the audio thread, under the engine lock). ppq < 0:
+ * the host gave no position, and the step clock free-runs. */
+static void song_pos(void *inst, double ppq, double bpm, int playing, int frames) {
+    inst_t *s = inst;
+    (void)frames;
+    s->pos_ppq = ppq;
+    s->pos_bpm = bpm;
+    s->pos_play = playing;
+    s->pos_frame = s->now;
+    if (bpm >= 20 && bpm <= 400) s->bpm = (float)bpm;   /* the free clock keeps the last tempo after a stop */
+}
+
+static const mpc_engine_t ENGINE = {create, destroy, midi, set_param, get_param, render, NULL, song_pos};
 const mpc_engine_t *mpc_engine(void) { return &ENGINE; }

@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #ifdef HAVE_ALSA
 #include <alsa/asoundlib.h>
 #include <stddef.h>
@@ -933,6 +934,220 @@ static void test_rechord(void) {
     e->destroy(s);
 }
 
+/* ---- the step clock (HAS_SONG_POS): ARP/HARP/PATTERN on the song position while MPC plays, free-running
+ * otherwise; one stepped chord per instance; RATE and tempo read live; transport stop ends a latched one ---- */
+#define FPB 22050.0   /* frames per beat at 120 BPM */
+enum { CLK_MAX = 64 };
+static int clk_on[CLK_MAX], clk_n, clk_total, clk_max_sounding, clk_bal[16][128];
+static long clk_blk;   /* the host block about to run */
+static double clk_loop = 4.0;
+static long clk_jit = 7919;
+static void clk_reset(void) { clk_n = clk_total = clk_max_sounding = 0; clk_blk = 0; memset(clk_bal, 0, sizeof clk_bal); ev_n = 0; }
+/* run blocks; mode 0: no song_pos (free), 1: playing at 120 BPM from ppq 0 at block 0, 2: song_pos with no position,
+ * 3: playing a 4-beat loop with MPC's ppq jitter, 4: stopped (ppq kept) */
+static void clk_run(const mpc_engine_t *e, void *s, int blocks, int mode) {
+    for (int b = 0; b < blocks; b++, clk_blk++) {
+        double ppq = clk_blk * 128 / FPB;
+        if (mode == 3) ppq = fmod(ppq, clk_loop) + ((clk_blk * clk_jit) % 12 - 9) * 0.0001;
+        if (mode == 1 || mode == 3 || mode == 4) e->song_pos(s, ppq, 120.0, mode != 4, 128);
+        if (mode == 2) e->song_pos(s, -1.0, 0.0, 1, 128);
+        e->render(s, blk, 128);
+        int on = 0, snd = 0;
+        for (int i = 0; i < ev_n; i++) { clk_bal[ev[i][0]][ev[i][1]] += ev[i][2] ? 1 : -1; on += ev[i][2] > 0; }
+        for (int c = 0; c < 16; c++) for (int k = 0; k < 128; k++) snd += clk_bal[c][k] > 0;
+        if (snd > clk_max_sounding) clk_max_sounding = snd;
+        if (on && clk_n < CLK_MAX) clk_on[clk_n++] = (int)clk_blk;
+        clk_total += on;
+        ev_n = 0;
+    }
+}
+static int clk_sounding(void) { int n = 0; for (int c = 0; c < 16; c++) for (int k = 0; k < 128; k++) n += clk_bal[c][k] > 0; return n; }
+static void *clk_new(const mpc_engine_t *e, const char *perform) {
+    void *s = e->create(NULL);
+    e->set_param(s, "sound", "0"); e->set_param(s, "voice_lead", "0");
+    e->set_param(s, "perform", perform); e->set_param(s, "rate", "3");   /* 1/16 */
+    return s;
+}
+static int grid_blk(double beat) { return (int)floor(beat * FPB / 128); }
+
+static void test_clock(void) {
+    const mpc_engine_t *e = mpc_engine();
+    CHECK(e->song_pos != NULL, "song_pos provided");
+    void *s;
+    int ok;
+
+    /* ARP 1/16 at 120 BPM, playing: a pad pressed 3000 frames after beat 2 (0.136 beat, the next 16th 0.114 away,
+     * under 1/32): nothing at the press, then every step on the block holding 44100 + k * 5512.5 */
+    s = clk_new(e, "2"); clk_reset();
+    clk_run(e, s, 368, 1);   /* block 368 starts at frame 47104 */
+    send(e, s, 0x90, 36, 100); clk_run(e, s, 500, 1);
+    ok = clk_n >= 8;
+    for (int k = 1; ok && k <= 8; k++) ok = clk_on[k - 1] == grid_blk(2.0 + k * 0.25);
+    CHECK(ok, "arp on the grid after a late press (first at %d, want %d)", clk_n ? clk_on[0] : -1, grid_blk(2.25));
+    CHECK(clk_max_sounding == 1, "arp: one note at a time (%d)", clk_max_sounding);
+    send(e, s, 0x80, 36, 0); clk_run(e, s, 2, 1);
+    CHECK(clk_sounding() == 0, "arp released (%d)", clk_sounding());
+    e->destroy(s);
+    /* pressed 0.2 beat before the next 16th (more than 1/32): the first note at once, the rest on the grid */
+    s = clk_new(e, "2"); clk_reset();
+    clk_run(e, s, 352, 1);   /* frame 45056, beat 2.043 */
+    send(e, s, 0x90, 36, 100); clk_run(e, s, 300, 1);
+    ok = clk_n >= 5 && clk_on[0] == 352;
+    for (int k = 1; ok && k < 5; k++) ok = clk_on[k] == grid_blk(2.0 + k * 0.25);
+    CHECK(ok, "a press far off the grid plays at once, then the grid (%d, %d; want 352, %d)", clk_on[0], clk_on[1], grid_blk(2.25));
+    send(e, s, 0x80, 36, 0); clk_run(e, s, 1, 1);
+    e->destroy(s);
+
+    /* pressed on a grid line (beat 64, block 11025 starts on it): that step at once, the next a 16th later */
+    s = clk_new(e, "2"); clk_reset();
+    clk_run(e, s, 11025, 1);
+    send(e, s, 0x90, 36, 100); clk_run(e, s, 100, 1);
+    CHECK(clk_n >= 3 && clk_on[0] == 11025 && clk_on[1] == grid_blk(64.25) && clk_on[2] == grid_blk(64.5),
+          "a press on the grid plays that step (%d, %d)", clk_n ? clk_on[0] : -1, clk_n > 1 ? clk_on[1] : -1);
+    send(e, s, 0x80, 36, 0); clk_run(e, s, 1, 1);
+    e->destroy(s);
+
+    /* PATTERN 1 (x..x..x...x.x...) sits on the bar: pressed 0.3 beat into bar 2 (16th 17, not a hit), the
+     * first hit is 16th 19, then 22, 26, 28, 32 */
+    s = clk_new(e, "6"); clk_reset();
+    clk_run(e, s, (int)(4.3 * FPB / 128), 1);
+    send(e, s, 0x90, 36, 100); clk_run(e, s, 1200, 1);
+    {
+        static const int want[] = {19, 22, 26, 28, 32};
+        ok = clk_n >= 5;
+        for (int i = 0; ok && i < 5; i++) ok = clk_on[i] == grid_blk(want[i] * 0.25);
+        CHECK(ok, "pattern on the bar (first hit at %d, want %d)", clk_n ? clk_on[0] : -1, grid_blk(19 * 0.25));
+    }
+    send(e, s, 0x80, 36, 0); clk_run(e, s, 2, 1);
+    CHECK(clk_sounding() == 0, "pattern released (%d)", clk_sounding());
+    e->destroy(s);
+
+    /* 600 s of a latched arp at 120 BPM, 1/16: exactly 4800 steps, free-running and on the song position
+     * (a whole-frame step drifted to 4801) */
+    for (int mode = 0; mode <= 1; mode += 1) {
+        s = clk_new(e, "2"); clk_reset();
+        e->set_param(s, "latch", "1");
+        send(e, s, 0x90, 36, 100); send(e, s, 0x80, 36, 0);
+        clk_run(e, s, 206718, mode);   /* 26459904 frames: steps 0..4799 */
+        CHECK(clk_total == 4800, "600 s latched arp, %s: %d steps (want 4800)", mode ? "song position" : "free", clk_total);
+        e->destroy(s);
+    }
+
+    /* RATE and the tempo act on a held arp within a step */
+    s = clk_new(e, "2"); clk_reset();
+    send(e, s, 0x90, 36, 100); clk_run(e, s, 100, 0);
+    clk_n = 0;
+    e->set_param(s, "rate", "0"); clk_run(e, s, 800, 0);   /* 1/4: a step every 172.3 blocks */
+    ok = clk_n >= 4 && clk_on[0] - 100 <= 173;
+    for (int i = 1; ok && i < 4; i++) ok = clk_on[i] - clk_on[i - 1] >= 172 && clk_on[i] - clk_on[i - 1] <= 173;
+    CHECK(ok, "RATE 1/4 on a held arp: steps 172 blocks apart (%d, %d)", clk_n > 1 ? clk_on[0] : -1, clk_n > 1 ? clk_on[1] - clk_on[0] : -1);
+    clk_n = 0;
+    e->set_param(s, "lfo_bpm", "60.00"); clk_run(e, s, 1500, 0);   /* 60 BPM: 344.5 blocks */
+    ok = clk_n >= 3 && clk_on[0] - 900 <= 345;
+    for (int i = 1; ok && i < 3; i++) ok = clk_on[i] - clk_on[i - 1] >= 344 && clk_on[i] - clk_on[i - 1] <= 345;
+    CHECK(ok, "60 BPM on a held arp: steps 344 blocks apart (%d)", clk_n > 1 ? clk_on[1] - clk_on[0] : -1);
+    send(e, s, 0x80, 36, 0); clk_run(e, s, 1, 0);
+    e->destroy(s);
+
+    /* overlapping pads 36 -> 37 (C -> Dm, ARP): one arp, the new chord's, in the old one's phase; letting go of
+     * 36 later does not stop it */
+    s = clk_new(e, "2"); clk_reset();
+    send(e, s, 0x90, 36, 100); clk_run(e, s, 50, 0);   /* steps at blocks 0, 43 */
+    clk_n = 0;
+    send(e, s, 0x90, 37, 100);
+    {
+        int c_after = 0;
+        for (int b = 0; b < 200; b++) {
+            e->render(s, blk, 128);
+            for (int i = 0; i < ev_n; i++) {
+                clk_bal[ev[i][0]][ev[i][1]] += ev[i][2] ? 1 : -1;
+                if (ev[i][2] && (ev[i][1] % 12 == 4 || ev[i][1] % 12 == 7 || ev[i][1] % 12 == 11)) c_after++;   /* E G B: C's */
+                if (ev[i][2] && clk_n < CLK_MAX) clk_on[clk_n++] = 50 + b;
+            }
+            if (clk_sounding() > clk_max_sounding) clk_max_sounding = clk_sounding();
+            ev_n = 0;
+        }
+        CHECK(c_after == 0 && clk_max_sounding == 1, "overlap: one arp stream (%d of C's notes after, %d at once)", c_after, clk_max_sounding);
+        CHECK(clk_n >= 2 && clk_on[0] == 50 && clk_on[1] == grid_blk(0.5), "overlap: the new chord keeps the phase (%d, %d)", clk_on[0], clk_n > 1 ? clk_on[1] : -1);
+    }
+    send(e, s, 0x80, 36, 0); clk_n = 0; clk_run(e, s, 200, 0);
+    CHECK(clk_n >= 3, "letting go of the old pad leaves the new arp running (%d steps)", clk_n);
+    send(e, s, 0x80, 37, 0); clk_run(e, s, 1, 0);
+    CHECK(clk_sounding() == 0, "overlap: all off (%d)", clk_sounding());
+    e->destroy(s);
+
+    /* transport stop ends a latched arp; a latched CHORD stays */
+    s = clk_new(e, "2"); clk_reset();
+    e->set_param(s, "latch", "1"); e->set_param(s, "transport", "1");
+    send(e, s, 0x90, 36, 100); send(e, s, 0x80, 36, 0); clk_run(e, s, 100, 1);
+    CHECK(clk_total >= 2 && clk_sounding() == 1, "latched arp runs (%d steps)", clk_total);
+    e->set_param(s, "transport", "0");
+    clk_total = 0; clk_run(e, s, 200, 4);
+    CHECK(clk_sounding() == 0 && clk_total == 0, "transport stop ends the latched arp (%d sounding, %d on)", clk_sounding(), clk_total);
+    e->set_param(s, "perform", "0");
+    send(e, s, 0x90, 36, 100); send(e, s, 0x80, 36, 0); clk_run(e, s, 2, 4);
+    e->set_param(s, "transport", "1"); clk_run(e, s, 2, 1);
+    e->set_param(s, "transport", "0"); clk_run(e, s, 2, 4);
+    CHECK(clk_sounding() == 4, "transport stop leaves a latched chord (%d)", clk_sounding());
+    e->set_param(s, "latch", "0"); clk_run(e, s, 1, 4);
+    CHECK(clk_sounding() == 0, "latch off ends it (%d)", clk_sounding());
+    e->destroy(s);
+
+    /* no song position (ppq -1): free-running from the press */
+    s = clk_new(e, "2"); clk_reset();
+    clk_run(e, s, 37, 2);
+    clk_blk = 0;
+    send(e, s, 0x90, 36, 100); clk_run(e, s, 200, 2);
+    ok = clk_n >= 5;
+    for (int k = 0; ok && k < 5; k++) ok = clk_on[k] == grid_blk(k * 0.25);
+    CHECK(ok, "ppq -1: free-running arp from the press (%d, %d)", clk_n ? clk_on[0] : -1, clk_n > 1 ? clk_on[1] : -1);
+    send(e, s, 0x80, 36, 0); clk_run(e, s, 1, 2);
+    e->destroy(s);
+
+    /* a loop with MPC's ppq jitter (-0.0009..+0.0002 beat), 20 times round: 4 steps a beat, none doubled or lost
+     * at the wrap (the wrap block's look-ahead may or may not have reached the loop start) */
+    for (int v = 0; v < 6; v++) {
+        static const double loops[3] = {4.0, 3.0, 8.0};
+        static const long jit[2] = {7919, 104729};
+        clk_loop = loops[v % 3]; clk_jit = jit[v / 3];
+        s = clk_new(e, "2"); clk_reset();
+        send(e, s, 0x90, 36, 100); clk_run(e, s, (int)(20 * clk_loop * FPB / 128), 3);
+        CHECK(clk_total == (int)(20 * 4 * clk_loop), "20 loops of %.0f beats: %d steps (want %d)", clk_loop, clk_total, (int)(20 * 4 * clk_loop));
+        send(e, s, 0x80, 36, 0); clk_run(e, s, 1, 3);
+        CHECK(clk_sounding() == 0, "loop: all off (%d)", clk_sounding());
+        e->destroy(s);
+    }
+
+    /* a tempo change steps ppq back a little (0.12 beat here, every 50 blocks): no step plays twice, none is lost
+     * past the furthest position reached */
+    s = clk_new(e, "2"); clk_reset();
+    send(e, s, 0x90, 36, 100);
+    {
+        double back = 0, reach = 0;
+        for (int b = 0; b < 4000; b++) {
+            if (b && b % 50 == 0) back += 0.12;
+            double ppq = b * 128 / FPB - back;
+            e->song_pos(s, ppq, 120.0, 1, 128);
+            e->render(s, blk, 128);
+            clk_total += ons();
+            ev_n = 0;
+            if (ppq + 128 / FPB > reach) reach = ppq + 128 / FPB;
+        }
+        int want = (int)ceil(reach / 0.25);
+        CHECK(clk_total == want, "ppq stepping back: %d steps (want %d)", clk_total, want);
+    }
+    send(e, s, 0x80, 36, 0); run(e, s, 1);
+    e->destroy(s);
+
+    /* HARP on the song position: one note per 1/64 from the grid, all sounding until let go */
+    s = clk_new(e, "5"); clk_reset();
+    send(e, s, 0x90, 36, 100); clk_run(e, s, 200, 1);
+    CHECK(clk_total == 16 && clk_sounding() == 16 && clk_on[1] == grid_blk(0.0625), "harp: 16 notes a 1/64 apart (%d, 2nd at %d)", clk_total, clk_n > 1 ? clk_on[1] : -1);
+    send(e, s, 0x80, 36, 0); clk_run(e, s, 1, 1);
+    CHECK(clk_sounding() == 0, "harp released (%d)", clk_sounding());
+    e->destroy(s);
+}
+
 /* What the device did (2026-10-06, Key 37): with MPC busy, our port's echoes came back later than the echo
  * window. A late echo of a quick key tap then played as a key: more chords, more echoes, and the keys' channel
  * taken for the echoes' own (status "SAME CH AS KEYS"). Late echoes must play nothing, however late. */
@@ -1010,6 +1225,7 @@ int main(void) {
     test_perform();
     test_routing();
     test_rechord();
+    test_clock();
     test_late_echo();
     test_synth_load();
     printf("%s\n", fails ? "FAILED" : "PASSED");

@@ -47,7 +47,13 @@ from a script: [docs/chordsmith.mp4](docs/chordsmith.mp4) (two minutes, with cap
   after you let go, until the next one.
 - **PERFORM**: how a chord is played, in time with the project tempo: all at once (CHORD), loosely
   (SLOP), arpeggiated up, down or up/down, run across four octaves (HARP), or as one of three rhythms
-  (PATTERN 1-3), at 1/4 to 1/32 notes. The **VOICING** dial walks the chord through its inversions: each
+  (PATTERN 1-3), at 1/4 to 1/32 notes. While MPC plays, the arp, harp and patterns run on the song
+  position: steps land on the project's grid and a pattern sits on the bar, whenever the chord comes in.
+  A chord played just before a grid line waits for it (up to a 1/32); one played further off sounds at
+  once and the next steps follow the grid. Stopped, they run on their own clock from the first chord.
+  RATE and tempo changes take effect on the next step. One arp, harp or pattern plays at a time: a new
+  chord takes it over in the same rhythm. Stopping MPC ends a latched arp, harp or pattern (a latched
+  CHORD or SLOP chord keeps sounding). PERFORM itself applies from the next chord played. The **VOICING** dial walks the chord through its inversions: each
   step up moves the lowest note up an octave, each step down the top note down, and a bass note stays put.
   BASS CHANNEL sends the bass note on its own MIDI channel, for a separate bass sound.
 - **SETUP**: PAD 1 NOTE (pads 1-8 play the chords from it, pads 9-16 the same chords an octave up), the
@@ -115,7 +121,9 @@ The engine is plain C on mpc-vst-plugins' generic wrapper (`wrapper/engine.h`, `
 
 - `src/theory.c`: scales, chord qualities, chord sets, names and voicings.
 - `src/chordsmith.c`: the engine (input mapping, button chords, strum/arp/pattern scheduling, latch, held
-  notes, the echo filter, state). It takes the host tempo through the wrapper's `lfo_bpm` (`HAS_LFO_BPM`).
+  notes, the echo filter, state). It takes the host tempo through the wrapper's `lfo_bpm` (`HAS_LFO_BPM`),
+  the song position through `song_pos()` (`HAS_SONG_POS`) and the transport's play/stop through
+  `transport` (`HAS_TRANSPORT`); the step clock follows docs/MIDI_TIMING.md in open-mpc.
 - `src/synth.c`: the preview synth (16 voices, sine table, no allocation on the audio thread).
 - `src/seq_out.c`: the ALSA port. It loads `libasound.so.2` at runtime, so building needs no ALSA headers.
   The hand-written event struct is checked against the real header in the tests.
